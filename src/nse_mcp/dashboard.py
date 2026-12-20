@@ -132,6 +132,74 @@ def _brief(tool: str, rep: dict) -> dict:
     return {k: ("ok" if v.get("ok") else v.get("error")) for k, v in steps.items() if isinstance(v, dict)}
 
 
+def env_file() -> Path:
+    """The dhan.env the skills read (same rule as nse_core.dhan_client)."""
+    return Path(os.environ.get("DHAN_ENV_FILE", str(Path.home() / ".nse-trading" / "dhan.env")))
+
+
+def read_env_file() -> dict:
+    p, out = env_file(), {}
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def save_credentials(client_id: str | None, token: str | None) -> dict:
+    """Write DHAN_CLIENT_ID / DHAN_ACCESS_TOKEN to dhan.env, keeping any other lines. Blank keeps the old value."""
+    cur = read_env_file()
+    cid = (client_id or "").strip() or cur.get("DHAN_CLIENT_ID", "")
+    tok = (token or "").strip() or cur.get("DHAN_ACCESS_TOKEN", "")
+    if not cid or not tok:
+        raise ValueError("enter both the client ID and the access token")
+    if not cid.isdigit():
+        raise ValueError("the Dhan client ID is a number")
+    if any(c.isspace() for c in tok) or len(tok) < 20:
+        raise ValueError("that doesn't look like a Dhan access token")
+    cur.update(DHAN_CLIENT_ID=cid, DHAN_ACCESS_TOKEN=tok,
+               DHAN_TOKEN_SAVED_AT=now_ist().isoformat(timespec="seconds"))
+    p = env_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    body = "# Dhan API credentials for nse-mcp. Keep this file private.\n" + \
+        "".join(f"{k}={v}\n" for k, v in cur.items())
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(body, encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, p)
+    return credential_status()
+
+
+def credential_status() -> dict:
+    """What the page may know: whether credentials exist, where, the ID, and the token's last 4 characters."""
+    f = read_env_file()
+    env_cid, env_tok = os.environ.get("DHAN_CLIENT_ID"), os.environ.get("DHAN_ACCESS_TOKEN")
+    cid, tok = credentials()
+    saved = f.get("DHAN_TOKEN_SAVED_AT")
+    stale = bool(saved) and saved[:10] != now_ist().date().isoformat()
+    return {"configured": bool(cid and tok), "client_id": cid, "token_hint": ("…" + tok[-4:]) if tok else None,
+            "file": str(env_file()), "token_saved_at": saved, "token_maybe_expired": stale,
+            "from_environment": bool(env_cid and env_tok)}
+
+
+def test_connection() -> dict:
+    """One read-only call (GET /fundlimit) to check the credentials."""
+    from nse_core import portfolio as P
+    from nse_core.dhan_client import DhanAuthError, DhanClient, DhanError
+    try:
+        funds = P.normalise_funds(DhanClient().get("/fundlimit"))
+        return {"ok": True, "message": f"Connected. Available funds Rs {funds['available']:,.0f}."}
+    except DhanAuthError as e:
+        return {"ok": False, "message": str(e)}
+    except DhanError as e:
+        return {"ok": False, "message": str(e)}
+
+
 def _failed_parts(rep: dict) -> list[str]:
     """Sub-steps of a workflow report that did not run cleanly (e.g. no Dhan data)."""
     out = []
@@ -204,7 +272,8 @@ class App:
         closed_today = [r for r in J.closed(rows) if str(r.get("closed_at", ""))[:10] == today]
         cid, tok = credentials()
         return {"now": now.isoformat(timespec="seconds"), "market": market, "version": __version__,
-                "home": str(home()), "env_file": str(home() / "dhan.env"), "dhan_credentials": bool(cid and tok), "settings": self.settings(),
+                "home": str(home()), "env_file": str(env_file()), "dhan_credentials": bool(cid and tok),
+                "credentials": credential_status(), "settings": self.settings(),
                 "session": self.wf.session(), "ticket": self.wf.ticket() if (home() / "plan.json").exists() else None,
                 "steps": steps, "open_trades": open_trades,
                 "today": {"closed": len(closed_today),
@@ -310,6 +379,10 @@ def make_handler(app: App):
                 body = json.loads(self.rfile.read(n) or b"{}")
                 if u.path == "/api/settings":
                     return self._json(app.save_settings(body))
+                if u.path == "/api/credentials":
+                    return self._json(save_credentials(body.get("client_id"), body.get("access_token")))
+                if u.path == "/api/credentials/test":
+                    return self._json(test_connection())
                 if u.path.startswith("/api/run/"):
                     return self._json(app.start(u.path.rsplit("/", 1)[-1], body))
             except KeyError:
@@ -393,6 +466,15 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
 <main>
   <section class="timeline" id="steps" aria-live="polite"></section>
   <aside>
+    <div class="box" id="credbox">
+      <h3>Dhan connection</h3>
+      <div id="credstate" class="note"></div>
+      <label for="cid">Client ID</label><input id="cid" inputmode="numeric" autocomplete="off">
+      <label for="tok">Access token</label><input id="tok" type="password" autocomplete="off" placeholder="paste today's token">
+      <p class="note">Generate a token on web.dhan.co → My Profile → Access DhanHQ APIs. Tokens expire daily. Saved only on this computer, in <span id="credfile"></span>.</p>
+      <p><button id="credsave">Save</button> <button class="ghost" id="credtest">Test connection</button></p>
+      <div id="credmsg" class="note"></div>
+    </div>
     <div class="box">
       <h3>Settings</h3>
       <label for="capital">Trading capital (Rs)</label><input id="capital" inputmode="decimal">
@@ -435,7 +517,12 @@ async function refresh(){
   try{s=await api("/api/state")}catch(e){$("clock").textContent="Dashboard stopped. Start nse-mcp again.";return}
   $("clock").textContent=new Date(s.now).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",weekday:"short",hour:"2-digit",minute:"2-digit",day:"numeric",month:"short"})+" IST";
   $("market").textContent="NSE "+s.market.replace("_","-");
-  $("creds").textContent=s.dhan_credentials?"Dhan credentials found":"No Dhan credentials: add DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN to "+s.env_file;
+  const c=s.credentials;
+  $("creds").textContent=c.configured?(c.token_maybe_expired?"Dhan token saved on an earlier day: paste today's token":"Dhan set up for client "+c.client_id):"Dhan not set up: enter your client ID and token";
+  $("creds").style.color=c.configured&&!c.token_maybe_expired?"":"var(--warn)";
+  $("credfile").textContent=c.file;
+  $("credstate").textContent=c.configured?`Client ${c.client_id}, token ${c.token_hint}`+(c.token_saved_at?` saved ${new Date(c.token_saved_at).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})}`:"")+(c.from_environment?" (from environment variables, which win over this file)":""):"Not set up yet.";
+  if(!$("cid").value&&c.client_id)$("cid").value=c.client_id;
   $("ver").textContent="nse-mcp "+s.version;
   if(!filled){for(const k of["capital","symbols","risk_pct","underlying","universe"])$(k).value=s.settings[k]??"";filled=true}
   $("steps").innerHTML=s.steps.map(st=>{
@@ -464,6 +551,16 @@ document.addEventListener("click",async e=>{
 });
 $("dlgX").onclick=()=>$("dlg").close();
 $("save").onclick=async()=>{const b={};for(const k of["capital","symbols","risk_pct","underlying","universe"])b[k]=$(k).value;await api("/api/settings",b);$("saved").textContent="Saved";setTimeout(()=>$("saved").textContent="",1500)};
+$("credsave").onclick=async()=>{
+  const r=await api("/api/credentials",{client_id:$("cid").value,access_token:$("tok").value});
+  $("credmsg").style.color=r.error?"var(--fail)":"";$("credmsg").textContent=r.error||"Saved.";
+  if(!r.error){$("tok").value="";refresh()}
+};
+$("credtest").onclick=async()=>{
+  $("credmsg").style.color="";$("credmsg").textContent="Checking…";
+  const r=await api("/api/credentials/test",{});
+  $("credmsg").style.color=r.ok?"var(--done)":"var(--fail)";$("credmsg").textContent=r.message||r.error;
+};
 refresh();setInterval(refresh,5000);
 </script>
 </body>

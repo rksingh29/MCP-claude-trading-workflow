@@ -61,7 +61,9 @@ Download `nse-mcp-windows-x64.zip` from the [latest release](https://github.com/
 
 It also shows your settings, today's P&L, the latest ticket and your open journal trades. The page is served on 127.0.0.1 only, behind a one-time key in the link. Keep the black window open while you use it.
 
-For the dashboard, put your Dhan credentials in `%USERPROFILE%\.nse-trading\dhan.env` as `DHAN_CLIENT_ID=...` and `DHAN_ACCESS_TOKEN=...` lines. Claude Desktop takes them from its config instead. Steps you run from Claude Desktop also show up on the dashboard, because both read the same saved reports.
+Enter your Dhan client ID and access token in the dashboard's **Dhan connection** box. The token is saved only on your computer, in `%USERPROFILE%\.nse-trading\dhan.env`, and the page only ever shows its last 4 characters. Use **Test connection** to check it with one read-only call. Tokens expire daily, and the dashboard reminds you when the saved token is from an earlier day.
+
+Claude Desktop reads the same file, so you can leave the `env` block out of its config. If you do set `env` there, it takes priority over the file. Steps you run from Claude Desktop also show up on the dashboard, because both read the same saved reports.
 
 Keep the whole folder together: the exe runs the skill scripts from its `_internal` folder. Windows SmartScreen may warn on first run because the exe isn't code-signed. Choose More info, then Run anyway.
 

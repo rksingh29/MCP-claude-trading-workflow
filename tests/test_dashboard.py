@@ -94,3 +94,35 @@ def test_http_requires_key_and_localhost():
         assert e.value.code == 403
     finally:
         srv.shutdown()
+
+
+def test_credentials_saved_to_dhan_env_and_masked(home):
+    tok = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.abc123WXYZ"
+    st = D.save_credentials("1000000001", tok)
+    env = (home / ".nse-trading" / "dhan.env").read_text()
+    assert "DHAN_CLIENT_ID=1000000001" in env and f"DHAN_ACCESS_TOKEN={tok}" in env
+    assert st["configured"] and st["client_id"] == "1000000001" and st["token_hint"] == "…WXYZ"
+    assert tok not in json.dumps(D.App().state())  # the token never goes back to the page
+    from nse_core.dhan_client import credentials
+    assert credentials() == ("1000000001", tok)
+    D.save_credentials("", "")  # blank keeps both
+    assert D.credential_status()["client_id"] == "1000000001"
+
+
+@pytest.mark.parametrize("cid,tok", [("abc", "x" * 30), ("123", "short"), ("123", "has space " * 5)])
+def test_credentials_validation(cid, tok):
+    with pytest.raises(ValueError):
+        D.save_credentials(cid, tok)
+
+
+def test_stale_token_flag(home):
+    D.save_credentials("1000000001", "t" * 40)
+    p = home / ".nse-trading" / "dhan.env"
+    p.write_text(p.read_text().replace("DHAN_TOKEN_SAVED_AT=" + D.read_env_file()["DHAN_TOKEN_SAVED_AT"],
+                                       "DHAN_TOKEN_SAVED_AT=2026-01-01T09:00:00+05:30"))
+    assert D.credential_status()["token_maybe_expired"] is True
+
+
+def test_connection_reports_missing_credentials():
+    r = D.test_connection()
+    assert r["ok"] is False and "credentials missing" in r["message"]
