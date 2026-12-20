@@ -96,6 +96,11 @@ def run_script_inline(script: str, args: list[str]) -> int:
             print(code, file=sys.stderr)
             return 1
         return int(code or 0)
+    except BaseException as e:  # show the real error, not PyInstaller's "Failed to execute script"
+        import traceback
+        traceback.print_exc()
+        print(f"{type(e).__name__}: {e}", file=sys.stderr)
+        return 1
     return 0
 
 

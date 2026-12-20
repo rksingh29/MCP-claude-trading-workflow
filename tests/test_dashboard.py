@@ -144,3 +144,37 @@ def test_auto_login_option(monkeypatch):
 def test_auto_login_bad_pin_rejected():
     with pytest.raises(ValueError):
         D.save_auto_login("1000000001", "12", "GEZDGNBVGY3TQOJQ")
+
+
+def _at(h, m, day=21):
+    return datetime(2026, 12, day, h, m, tzinfo=IST)
+
+
+def test_autopilot_schedule(monkeypatch):
+    app = D.App()
+    assert app.autopilot_due(_at(9, 0)) == []  # off by default
+    app.save_settings({"autopilot": True, "check_minutes": 5})
+    assert app.autopilot_due(_at(9, 0)) == ["pre-open"]
+    assert app.autopilot_due(_at(10, 0)) == ["open", "in-trade"]
+    assert app.autopilot_due(_at(13, 0)) == ["in-trade"]
+    assert app.autopilot_due(_at(16, 0)) == ["close"]
+    assert app.autopilot_due(_at(10, 0, day=20)) == []  # Sunday
+
+
+def test_autopilot_respects_interval_and_ticket(monkeypatch):
+    app = D.App()
+    app.save_settings({"autopilot": True, "check_minutes": 5})
+    monkeypatch.setattr(D, "now_ist", lambda: _at(10, 0))
+    import nse_mcp.runner as R
+    monkeypatch.setattr(R, "now_ist", lambda: _at(10, 0))
+    save_report("check_trade", {"generated_at": _at(9, 58).isoformat(), "summary": {}}, _at(9, 58))
+    save_report("scan_and_plan", {"generated_at": _at(9, 58).isoformat(), "summary": {"result": "PASS"}}, _at(9, 58))
+    assert app.autopilot_due(_at(10, 0)) == []
+    assert app.autopilot_due(_at(10, 4)) == ["in-trade"]
+
+
+def test_scan_card_says_what_it_trades():
+    from nse_mcp.workflows import orb_instrument
+    assert orb_instrument("NIFTY,BANKNIFTY") == "index futures (front month)"
+    assert orb_instrument("RELIANCE,SBIN") == "stocks, cash intraday"
+    assert orb_instrument("RELIANCE", ["--stock-futures"]) == "stock futures (front month)"

@@ -24,6 +24,17 @@ from .registry import SkillTool
 from .runner import data_delay, market_status, run_script, save_report
 
 EVENT_HALF_SIZE = {"high", "expiry"}
+INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "NIFTY 50", "NIFTY BANK"}
+
+
+def orb_instrument(symbols: str, orb_args: list[str] | None = None) -> str:
+    """What the ORB scan trades for these symbols (the scanner's own defaults)."""
+    syms = {x.strip().upper() for x in symbols.split(",") if x.strip()}
+    if syms and syms <= INDEX_SYMBOLS:
+        return "index futures (front month)"
+    if "--stock-futures" in (orb_args or []):
+        return "stock futures (front month)" if not syms & INDEX_SYMBOLS else "index and stock futures"
+    return "stocks, cash intraday" if not syms & INDEX_SYMBOLS else "index futures and cash stocks"
 
 
 class Workflows:
@@ -166,7 +177,8 @@ class Workflows:
         results = (scan.get("result") or {}).get("results", [])
         trig = [r for r in results if r.get("state") == "TRIGGERED"]
         target = pick or (trig[0]["symbol"] if trig else None)
-        summary: dict[str, Any] = {"states": {r["symbol"]: r.get("state") for r in results}}
+        summary: dict[str, Any] = {"instrument": orb_instrument(symbols, orb_args),
+                                   "states": {r["symbol"]: r.get("state") for r in results}}
         if not target:
             summary.update(result="WAIT", why="no TRIGGERED setup yet; re-run after the next 5-minute bar (cut-off 11:30)")
             return self._envelope("scan_and_plan", True, steps, summary, save)

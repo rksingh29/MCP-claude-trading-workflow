@@ -119,8 +119,8 @@ def _brief(tool: str, rep: dict) -> dict:
         return {k: s.get(k) for k in ("decision", "size_factor", "exposure_pct", "bias", "events_today",
                                       "max_new_risk_today_rs", "note") if s.get(k) not in (None, [], "")}
     if tool == "scan_and_plan":
-        return {k: s.get(k) for k in ("result", "why", "symbol", "verdict", "risk_check", "ticket", "states")
-                if s.get(k) not in (None, {}, "")}
+        return {k: s.get(k) for k in ("instrument", "result", "why", "symbol", "verdict", "risk_check", "ticket",
+                                      "states") if s.get(k) not in (None, {}, "")}
     if tool == "check_trade":
         return {k: s.get(k) for k in ("actions", "day_pnl", "oi_read", "warnings") if s.get(k) not in (None, [])}
     if tool == "end_of_day":
@@ -229,6 +229,7 @@ class App:
         self.running: dict[str, str] = {}
         self.errors: dict[str, str] = {}
         self.lock = threading.Lock()
+        self.autopilot_info: dict = {"on": False, "last": None, "next": None}
 
     # ---- settings ----------------------------------------------------------
     def settings_path(self) -> Path:
@@ -237,7 +238,7 @@ class App:
     def settings(self) -> dict:
         p = self.settings_path()
         s = {"capital": None, "symbols": "NIFTY,BANKNIFTY", "risk_pct": 0.5, "underlying": "NIFTY",
-             "universe": "nifty50"}
+             "universe": "nifty50", "autopilot": False, "check_minutes": 5}
         if p.exists():
             try:
                 s.update(json.loads(p.read_text()))
@@ -253,6 +254,10 @@ class App:
         for k in ("symbols", "underlying", "universe"):
             if new.get(k):
                 s[k] = str(new[k]).upper() if k != "universe" else str(new[k])
+        if "autopilot" in new:
+            s["autopilot"] = bool(new["autopilot"])
+        if new.get("check_minutes") not in (None, ""):
+            s["check_minutes"] = max(2, min(60, int(float(new["check_minutes"]))))
         p = self.settings_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(s, indent=2))
@@ -285,7 +290,7 @@ class App:
                 "home": str(home()), "env_file": str(env_file()), "dhan_credentials": bool(cid and tok),
                 "credentials": credential_status(), "settings": self.settings(),
                 "session": self.wf.session(), "ticket": self.wf.ticket() if (home() / "plan.json").exists() else None,
-                "steps": steps, "open_trades": open_trades,
+                "steps": steps, "open_trades": open_trades, "autopilot": self.autopilot_info,
                 "today": {"closed": len(closed_today),
                           "net_pnl_rs": round(sum(float(r["net_pnl"]) for r in closed_today), 2)}}
 
@@ -330,6 +335,61 @@ class App:
         finally:
             with self.lock:
                 self.running.pop(sid, None)
+
+    # ---- autopilot -----------------------------------------------------------
+    def autopilot_due(self, now: datetime) -> list[str]:
+        """Steps the schedule says should run now. Only on trading days; analysis only, never orders."""
+        s = self.settings()
+        if not s.get("autopilot") or market_status(now) in ("weekend", "holiday"):
+            return []
+        every = timedelta(minutes=int(s.get("check_minutes") or 5))
+        t, day0 = now.time(), _since("daily", now)
+        due = []
+
+        def last(tool):
+            got = latest_report(tool, day0)
+            if not got:
+                return None, None
+            rep = got[1]
+            try:
+                return datetime.fromisoformat(rep.get("generated_at")), rep
+            except (TypeError, ValueError):
+                return day0, rep
+
+        when, _ = last("morning_routine")
+        if _t("08:45") <= t <= _t("09:25") and when is None:
+            due.append("pre-open")
+        if _t("09:30") <= t <= _t("11:30"):
+            when, rep = last("scan_and_plan")
+            got_ticket = rep and (rep.get("summary") or {}).get("result") in ("PASS", "REDUCE", "SKIP", "NO TRADE")
+            if not got_ticket and (when is None or now - when >= every):
+                due.append("open")
+        if _t("09:30") <= t <= _t("15:20"):
+            when, _ = last("check_trade")
+            if when is None or now - when >= every:
+                due.append("in-trade")
+        when, _ = last("end_of_day")
+        if t >= _t("15:45") and when is None:
+            due.append("close")
+        return due
+
+    def autopilot_tick(self, now: datetime | None = None) -> list[str]:
+        now = now or now_ist()
+        due = self.autopilot_due(now)
+        for sid in due:
+            if sid not in self.running:
+                self.start(sid, {})
+        on = bool(self.settings().get("autopilot"))
+        self.autopilot_info = {"on": on, "last": now.isoformat(timespec="seconds") if due else self.autopilot_info.get("last"),
+                               "started": due or self.autopilot_info.get("started", [])}
+        return due
+
+    def autopilot_loop(self, stop: threading.Event, every_s: float = 20.0) -> None:
+        while not stop.wait(every_s):
+            try:
+                self.autopilot_tick()
+            except Exception:
+                traceback.print_exc()
 
     def report(self, name: str) -> dict:
         p = (reports_dir() / Path(name).name)
@@ -423,6 +483,8 @@ def serve(port: int = 8765, open_browser: bool = True) -> None:
     print(f"nse-mcp {__version__} workflow dashboard: {url}", flush=True)
     print("Leave this window open while you use the dashboard. Close it (or Ctrl+C) to stop.")
     print("Read-only: nothing here places, changes or cancels an order.", flush=True)
+    stop = threading.Event()
+    threading.Thread(target=app.autopilot_loop, args=(stop,), daemon=True).start()
     if open_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
     try:
@@ -430,6 +492,7 @@ def serve(port: int = 8765, open_browser: bool = True) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        stop.set()
         srv.server_close()
 
 
@@ -483,6 +546,16 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
 <main>
   <section class="timeline" id="steps" aria-live="polite"></section>
   <aside>
+    <div class="box" id="apbox">
+      <h3>Autopilot</h3>
+      <label class="radio"><input type="checkbox" id="ap"> Run the steps on schedule</label>
+      <label for="apmin">In-trade check every (minutes)</label><input id="apmin" inputmode="numeric">
+      <p class="note">On trading days, while this window is open: Before the open once between 08:45 and 09:25,
+      Scan and plan every few minutes from 09:30 until it gives a ticket or 11:30, In the trade every few minutes
+      from 09:30 to 15:20, After the close once from 15:45. You still place and exit every order yourself in Dhan;
+      the page beeps and the tab title changes when the exit manager says EXIT, TRAIL, TIGHTEN or SET STOP.</p>
+      <div class="note" id="apstate"></div>
+    </div>
     <div class="box" id="credbox">
       <h3>Dhan connection</h3>
       <div id="credstate" class="note"></div>
@@ -564,7 +637,10 @@ async function refresh(){
   if(!modeSet){setMode(c.mode);modeSet=true}
   if(!$("cid").value&&c.client_id)$("cid").value=c.client_id;
   $("ver").textContent="nse-mcp "+s.version;
-  if(!filled){for(const k of["capital","symbols","risk_pct","underlying","universe"])$(k).value=s.settings[k]??"";filled=true}
+  if(!filled){for(const k of["capital","symbols","risk_pct","underlying","universe"])$(k).value=s.settings[k]??"";
+    $("ap").checked=!!s.settings.autopilot;$("apmin").value=s.settings.check_minutes??5;filled=true}
+  $("apstate").textContent=s.settings.autopilot?("On."+(s.autopilot.last?" Last started "+(s.autopilot.started||[]).join(", ")+" at "+new Date(s.autopilot.last).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit"})+".":"")+(s.market==="weekend"||s.market==="holiday"?" Market closed today, so nothing runs.":"")):"Off: run each step with its button.";
+  alertOnActions(s);
   $("steps").innerHTML=s.steps.map(st=>{
     const when=st.window?st.window[0]+"–"+st.window[1]+" IST":st.cadence==="daily"?"":st.cadence;
     const last=st.last_run?"Last run "+new Date(st.last_run).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit"})+(st.data_delay&&st.data_delay!=="n/a"?" · data "+st.data_delay:""):"";
@@ -591,6 +667,16 @@ document.addEventListener("click",async e=>{
 });
 $("dlgX").onclick=()=>$("dlg").close();
 $("save").onclick=async()=>{const b={};for(const k of["capital","symbols","risk_pct","underlying","universe"])b[k]=$(k).value;await api("/api/settings",b);$("saved").textContent="Saved";setTimeout(()=>$("saved").textContent="",1500)};
+let lastAlert="";
+function alertOnActions(s){
+  const st=s.steps.find(x=>x.id==="in-trade");const acts=(st&&st.brief&&st.brief.actions)||[];
+  const hot=Array.isArray(acts)?acts.filter(a=>["EXIT","TRAIL","TIGHTEN","SET STOP"].includes(a.action)):[];
+  const key=hot.map(a=>a.contract+":"+a.action).join("|")+"@"+(st&&st.last_run);
+  document.title=hot.length?"⚠ "+hot.map(a=>a.action+" "+(a.contract||"")).join(", "):"nse-mcp · Today's workflow";
+  if(hot.length&&key!==lastAlert){lastAlert=key;try{const c=new AudioContext(),o=c.createOscillator();o.frequency.value=880;o.connect(c.destination);o.start();setTimeout(()=>{o.stop();c.close()},400)}catch(e){}}
+}
+async function saveAp(){await api("/api/settings",{autopilot:$("ap").checked,check_minutes:$("apmin").value});refresh()}
+$("ap").onchange=saveAp;$("apmin").onchange=saveAp;
 let modeSet=false;
 function mode(){return document.querySelector("input[name=mode]:checked")?.value||"token"}
 function setMode(m){document.querySelector(`input[name=mode][value=${m}]`).checked=true;$("m-token").hidden=m!=="token";$("m-totp").hidden=m!=="totp"}
