@@ -229,3 +229,29 @@ def test_unlogged_from_check_and_log_with_stop(monkeypatch):
     j = calls[-1][1]
     assert calls[-1][0] == "trade_journal" and j[:3] == ["add", "--underlying", "NIFTY"]
     assert "--tags" in j and "sid:64101" in j and j[-2:] == ["--target", "60.0"]
+
+
+def test_alert_once_per_new_action_and_only_in_market_hours():
+    app = D.App()
+    acts = [{"contract": "NIFTY 25950 CE", "action": "SET STOP", "reason": "no stop"}]
+    app._alerts(acts, datetime(2026, 12, 20, 11, 0, tzinfo=IST))  # Sunday: logged, no sound
+    assert app.alert_seq == 0 and app.activity[-1]["kind"] == "note"
+    app.alerted.clear()
+    app._alerts(acts, MON)
+    assert app.alert_seq == app.activity[-1]["id"] and app.activity[-1]["alert"]
+    first = app.alert_seq
+    app._alerts(acts, MON)  # same action again: no new alert
+    assert app.alert_seq == first
+    app._alerts([{"contract": "NIFTY 25950 CE", "action": "EXIT", "reason": "stop hit"}], MON)
+    assert app.alert_seq > first and "EXIT" in app.activity[-1]["text"]
+
+
+def test_activity_logs_runs_and_results(home):
+    app = D.App()
+    app._after("open", {"summary": {"result": "PASS", "symbol": "NIFTY", "paper_trade": {
+        "ok": True, "side": "long", "qty": 75, "contract": "NIFTY FUT", "entry": 26100, "fill": "live price", "stop": 26000}}}, MON)
+    kinds = [e["kind"] for e in app.activity]
+    assert kinds == ["done", "paper"] and "Paper trade taken" in app.activity[-1]["text"]
+    s = app.state()
+    assert s["activity"][0]["kind"] == "paper" and s["settings"]["sound"] is True
+    assert (home / "activity").exists()

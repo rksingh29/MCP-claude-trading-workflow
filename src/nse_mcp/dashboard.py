@@ -16,6 +16,7 @@ import secrets
 import threading
 import traceback
 import webbrowser
+from collections import deque
 from datetime import datetime, time, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,6 +52,7 @@ STEPS = [
      "Journal trades re-costed with charges and slippage, stats by setup."),
 ]
 STEP_BY_ID = {s[0]: s for s in STEPS}
+ALERT_ACTIONS = ("EXIT", "TRAIL", "TIGHTEN", "SET STOP")
 
 
 def _t(s: str) -> time:
@@ -240,6 +242,10 @@ class App:
         self.autopilot_info: dict = {"on": False, "last": None, "next": None}
         self.paper_busy = False
         self.notes: dict[str, str] = {}
+        self.activity: deque = deque(maxlen=300)
+        self.seq = 0
+        self.alert_seq = 0
+        self.alerted: dict[str, str] = {}  # contract -> action already alerted
 
     # ---- settings ----------------------------------------------------------
     def settings_path(self) -> Path:
@@ -248,7 +254,8 @@ class App:
     def settings(self) -> dict:
         p = self.settings_path()
         s = {"capital": None, "symbols": "NIFTY,BANKNIFTY", "risk_pct": 0.5, "underlying": "NIFTY",
-             "universe": "nifty50", "autopilot": False, "check_minutes": 5, "paper": False}
+             "universe": "nifty50", "autopilot": False, "check_minutes": 5, "paper": False,
+             "sound": True}
         if p.exists():
             try:
                 s.update(json.loads(p.read_text()))
@@ -264,7 +271,7 @@ class App:
         for k in ("symbols", "underlying", "universe"):
             if new.get(k):
                 s[k] = str(new[k]).upper() if k != "universe" else str(new[k])
-        for k in ("autopilot", "paper"):
+        for k in ("autopilot", "paper", "sound"):
             if k in new:
                 s[k] = bool(new[k])
         if new.get("check_minutes") not in (None, ""):
@@ -303,11 +310,73 @@ class App:
                 "session": self.wf.session(), "ticket": self.wf.ticket() if (home() / "plan.json").exists() else None,
                 "steps": steps, "open_trades": open_trades, "autopilot": self.autopilot_info,
                 "paper": PT.status(now), "paper_busy": self.paper_busy, "unlogged": self.unlogged(),
+                "activity": list(self.activity)[-60:][::-1], "alert_seq": self.alert_seq,
                 "today": {"closed": len(closed_today),
                           "net_pnl_rs": round(sum(float(r["net_pnl"]) for r in closed_today), 2)}}
 
     # ---- running a step ------------------------------------------------------
-    def start(self, sid: str, params: dict) -> dict:
+    # ---- activity log ---------------------------------------------------------
+    def log(self, kind: str, text: str, alert: bool = False, now: datetime | None = None) -> dict:
+        """One line in the page's Activity box, also kept in ~/.nse-trading/activity/<date>.log."""
+        now = now or now_ist()
+        with self.lock:
+            self.seq += 1
+            e = {"id": self.seq, "at": now.isoformat(timespec="seconds"), "kind": kind, "text": text, "alert": alert}
+            if alert:
+                self.alert_seq = self.seq
+            self.activity.append(e)
+        try:
+            f = home() / "activity" / f"{now.date().isoformat()}.log"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            with f.open("a", encoding="utf-8") as fh:
+                fh.write(f"{now.strftime('%H:%M:%S')} {kind.upper():6} {text}\n")
+        except OSError:
+            pass
+        return e
+
+    def _alerts(self, actions: list, now: datetime) -> None:
+        """Alert once per new EXIT/TRAIL/TIGHTEN/SET STOP on a contract, and only while NSE is open."""
+        hot = {str(a.get("contract")): a for a in actions or [] if isinstance(a, dict) and a.get("action") in ALERT_ACTIONS}
+        live = market_status(now) == "open"
+        for c, a in hot.items():
+            if self.alerted.get(c) == a["action"]:
+                continue
+            why = f"{a['action']} {c}" + (f" (new stop {a['new_stop']})" if a.get("new_stop") else "") + \
+                  (f": {a['reason']}" if a.get("reason") else "")
+            self.log("alert" if live else "note", why if live else why + " [market closed, no sound]", alert=live, now=now)
+        self.alerted = {c: a["action"] for c, a in hot.items()}
+
+    def _after(self, sid: str, res: dict | None, now: datetime) -> None:
+        """Log what a finished step found."""
+        title = STEP_BY_ID[sid][1]
+        sm = (res or {}).get("summary") or {}
+        if sid == "pre-open":
+            self.log("done", f"{title}: {sm.get('decision')}, size x{sm.get('size_factor')}", now=now)
+        elif sid == "open":
+            line = f"{title}: {sm.get('result')}" + (f" {sm.get('symbol')}" if sm.get("symbol") else "") + \
+                   (f" ({sm.get('why')})" if sm.get("why") else "")
+            self.log("done", line, now=now)
+            pt = sm.get("paper_trade")
+            if pt:
+                self.log("paper", (f"Paper trade taken: {pt.get('side')} {pt.get('qty')} {pt.get('contract')} at "
+                                   f"{pt.get('entry')} ({pt.get('fill')}), stop {pt.get('stop')}") if pt.get("ok")
+                         else f"Paper trade not taken: {pt.get('error')}", now=now)
+        elif sid == "in-trade":
+            acts = sm.get("actions") if isinstance(sm.get("actions"), list) else []
+            line = "; ".join(f"{a.get('contract')} {a.get('action')}" + (f" ltp {a.get('ltp')}" if a.get("ltp") is not None else "")
+                             for a in acts) or "no open positions"
+            self.log("done", f"{title}: {line}", now=now)
+            for c in ((sm.get("paper") or {}).get("closed") or []):
+                self.log("paper", f"Paper trade closed: {c.get('contract')} at {c.get('exit')}, net Rs {c.get('net_pnl')} "
+                                  f"({c.get('exit_reason')})", now=now)
+            self._alerts(acts + ((sm.get("paper") or {}).get("checked") or [] if sm.get("source") != "paper" else []), now)
+        elif sid == "close":
+            self.log("done", f"{title}: journal in sync {sm.get('journal_in_sync')}, tomorrow "
+                             f"{sm.get('tomorrow_decision')}", now=now)
+        else:
+            self.log("done", f"{title} finished", now=now)
+
+    def start(self, sid: str, params: dict, by: str = "you") -> dict:
         if sid not in STEP_BY_ID:
             raise KeyError(sid)
         with self.lock:
@@ -316,40 +385,47 @@ class App:
             self.running[sid] = now_ist().isoformat(timespec="seconds")
             self.errors.pop(sid, None)
             self.notes.pop(sid, None)
+        self.log("run", f"{STEP_BY_ID[sid][1]} started" + (" by autopilot" if by == "autopilot" else ""))
         threading.Thread(target=self._run, args=(sid, params), daemon=True).start()
         return {"started": True}
 
     def _run(self, sid: str, params: dict) -> None:
         s = {**self.settings(), **{k: v for k, v in params.items() if v not in (None, "")}}
         cap = float(s["capital"]) if s.get("capital") else None
+        res = None
         try:
             if sid == "pre-open":
                 if not cap:
                     raise ValueError("set your trading capital first")
-                self.wf.morning_routine(cap, symbols=s["symbols"], save=True)
+                res = self.wf.morning_routine(cap, symbols=s["symbols"], save=True)
             elif sid == "open":
-                self.wf.scan_and_plan(cap, symbols=s["symbols"], risk_pct=float(s["risk_pct"]), save=True,
+                res = self.wf.scan_and_plan(cap, symbols=s["symbols"], risk_pct=float(s["risk_pct"]), save=True,
                                       paper=bool(s.get("paper")))
             elif sid == "log":
                 if not (home() / "plan.json").exists():
                     save_report("log_trade", {"generated_at": now_ist().isoformat(timespec="seconds"), "summary": {
                         "idle": True, "note": "No plan yet, so nothing to log. Scan and plan writes one; a position you "
                                               "opened yourself in Dhan can be logged from the Not in your journal box."}})
+                    self.log("done", "Log the trade: no plan yet, nothing to log")
                     return
                 res = self.wf.log_trade(True)
                 save_report("log_trade", res)
                 if not res.get("ok"):
                     raise RuntimeError(res.get("error") or "journal add failed")
+                res = {"summary": {}}
             elif sid == "in-trade":
-                self.wf.check_trade(underlying=s["underlying"], save=True)
+                res = self.wf.check_trade(underlying=s["underlying"], save=True)
             elif sid == "close":
-                self.wf.end_of_day(cap, universe=s["universe"], save=True)
+                res = self.wf.end_of_day(cap, universe=s["universe"], save=True)
             elif sid == "weekly":
                 self.wf.weekly_review(cap, save=True)
             elif sid == "monthly":
                 self.wf.monthly_review(cap, save=True)
+            if res is not None:
+                self._after(sid, res, now_ist())
         except Exception as e:  # shown on the card
             self.errors[sid] = f"{type(e).__name__}: {e}"
+            self.log("error", f"{STEP_BY_ID[sid][1]} failed: {self.errors[sid]}")
             traceback.print_exc()
         finally:
             with self.lock:
@@ -397,7 +473,7 @@ class App:
         due = self.autopilot_due(now)
         for sid in due:
             if sid not in self.running:
-                self.start(sid, {})
+                self.start(sid, {}, by="autopilot")
         on = bool(self.settings().get("autopilot"))
         self.autopilot_info = {"on": on, "last": now.isoformat(timespec="seconds") if due else self.autopilot_info.get("last"),
                                "started": due or self.autopilot_info.get("started", [])}
@@ -421,6 +497,8 @@ class App:
         res = self.wf.log_unlogged(str(body.get("security_id") or ""), float(body["stop"]),
                                    body.get("target") or None)
         if res.get("ok"):
+            self.log("done", f"Logged {res['contract']} in the journal with stop {res['stop']}")
+            self.alerted.pop(res["contract"], None)
             self.start("in-trade", {})  # re-check so the card shows the stop at once
         return res
 
@@ -432,11 +510,18 @@ class App:
             self.paper_busy = True
         try:
             if action == "take":
-                return self.wf.paper_take(save=True)["summary"]
+                r = self.wf.paper_take(save=True)["summary"]
+                self.log("paper", f"Paper trade taken by hand: {r.get('side')} {r.get('qty')} {r.get('contract')} at "
+                                  f"{r.get('entry')} ({r.get('fill')})" if r.get("ok") else f"Paper trade not taken: {r.get('error')}")
+                return r
             if action == "close":
                 price = body.get("price")
-                return self.wf.paper_close(str(body.get("id") or ""), float(price) if price not in (None, "") else None,
-                                           save=True)["summary"]
+                r = self.wf.paper_close(str(body.get("id") or ""), float(price) if price not in (None, "") else None,
+                                        save=True)["summary"]
+                c = r.get("closed") or {}
+                self.log("paper", f"Paper trade closed by hand: {c.get('contract')} at {c.get('exit')}, net Rs "
+                                  f"{c.get('net_pnl')}" if r.get("ok") else f"Paper close failed: {r.get('error')}")
+                return r
             if action == "check":
                 return self.wf.paper_check(save=True)["summary"]
             raise KeyError(action)
@@ -590,6 +675,9 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
 .note{font-size:13px;color:var(--muted)}
 .modes{margin:8px 0 2px}.radio{display:flex;gap:6px;align-items:center;color:var(--ink);font-size:14px;margin:2px 0}
 .radio input{width:auto}
+.act{max-height:340px;overflow:auto;font-size:13px;margin-top:6px}.act div{padding:2px 0;border-bottom:1px solid var(--line)}
+.act time{color:var(--muted);margin-right:8px;font-variant-numeric:tabular-nums}.act .k{display:inline-block;width:52px;font-weight:600;font-size:11px;color:var(--muted)}
+.act .alert .k,.act .error .k{color:var(--fail)}.act .paper .k{color:var(--accent)}.act .done .k{color:var(--done)}
 .ptrade{font-size:14px;border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:8px 0}
 </style>
 </head>
@@ -601,7 +689,12 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
   <span class="meta" id="creds"></span>
 </header>
 <main>
-  <section class="timeline" id="steps" aria-live="polite"></section>
+  <section class="timeline">
+    <div class="timeline" id="steps" aria-live="polite"></div>
+    <div class="box"><div class="row"><h3 style="flex:1;margin:0">Activity</h3>
+      <span class="note">also saved in <span id="actfile"></span></span></div>
+      <div id="act" class="act"></div></div>
+  </section>
   <aside>
     <div class="box" id="unlogbox" hidden><h3>Not in your journal</h3>
       <p class="note">Open at Dhan but not logged, so the exit manager has no stop for it. Enter your stop to log it.</p>
@@ -610,10 +703,12 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
       <h3>Autopilot</h3>
       <label class="radio"><input type="checkbox" id="ap"> Run the steps on schedule</label>
       <label for="apmin">In-trade check every (minutes)</label><input id="apmin" inputmode="numeric">
+      <label class="radio"><input type="checkbox" id="snd"> Beep on a new alert (market hours only)</label>
       <p class="note">On trading days, while this window is open: Before the open once between 08:45 and 09:25,
       Scan and plan every few minutes from 09:30 until it gives a ticket or 11:30, In the trade every few minutes
       from 09:30 to 15:20, After the close once from 15:45. You still place and exit every order yourself in Dhan;
-      the page beeps and the tab title changes when the exit manager says EXIT, TRAIL, TIGHTEN or SET STOP.</p>
+      the page beeps once, and the tab title changes, when the exit manager first says EXIT, TRAIL, TIGHTEN or SET STOP
+      for a position while NSE is open. Every run, alert and paper fill is listed under Activity.</p>
       <div class="note" id="apstate"></div>
     </div>
     <div class="box" id="paperbox">
@@ -710,11 +805,12 @@ async function refresh(){
   if(!$("cid").value&&c.client_id)$("cid").value=c.client_id;
   $("ver").textContent="nse-mcp "+s.version;
   if(!filled){for(const k of["capital","symbols","risk_pct","underlying","universe"])$(k).value=s.settings[k]??"";
-    $("ap").checked=!!s.settings.autopilot;$("pm").checked=!!s.settings.paper;$("apmin").value=s.settings.check_minutes??5;filled=true}
+    $("ap").checked=!!s.settings.autopilot;$("snd").checked=s.settings.sound!==false;$("pm").checked=!!s.settings.paper;$("apmin").value=s.settings.check_minutes??5;filled=true}
   $("apstate").textContent=s.settings.autopilot?("On."+(s.autopilot.last?" Last started "+(s.autopilot.started||[]).join(", ")+" at "+new Date(s.autopilot.last).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit"})+".":"")+(s.market==="weekend"||s.market==="holiday"?" Market closed today, so nothing runs.":"")):"Off: run each step with its button.";
   alertOnActions(s);
   paperView(s);
   unlogView(s);
+  actView(s);
   $("steps").innerHTML=s.steps.map(st=>{
     const when=st.window?st.window[0]+"–"+st.window[1]+" IST":st.cadence==="daily"?"":st.cadence;
     const last=st.last_run?"Last run "+new Date(st.last_run).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit"})+(st.data_delay&&st.data_delay!=="n/a"?" · data "+st.data_delay:""):"";
@@ -743,16 +839,22 @@ document.addEventListener("click",async e=>{
 });
 $("dlgX").onclick=()=>$("dlg").close();
 $("save").onclick=async()=>{const b={};for(const k of["capital","symbols","risk_pct","underlying","universe"])b[k]=$(k).value;await api("/api/settings",b);$("saved").textContent="Saved";setTimeout(()=>$("saved").textContent="",1500)};
-let lastAlert="";
+let lastAlert=null;
 function alertOnActions(s){
   const st=s.steps.find(x=>x.id==="in-trade");const acts=(st&&st.brief&&st.brief.actions)||[];
-  const hot=Array.isArray(acts)?acts.filter(a=>["EXIT","TRAIL","TIGHTEN","SET STOP"].includes(a.action)):[];
-  const key=hot.map(a=>a.contract+":"+a.action).join("|")+"@"+(st&&st.last_run);
+  const hot=s.market==="open"&&Array.isArray(acts)?acts.filter(a=>["EXIT","TRAIL","TIGHTEN","SET STOP"].includes(a.action)):[];
   document.title=hot.length?"⚠ "+hot.map(a=>a.action+" "+(a.contract||"")).join(", "):"nse-mcp · Today's workflow";
-  if(hot.length&&key!==lastAlert){lastAlert=key;try{const c=new AudioContext(),o=c.createOscillator();o.frequency.value=880;o.connect(c.destination);o.start();setTimeout(()=>{o.stop();c.close()},400)}catch(e){}}
+  if(lastAlert===null){lastAlert=s.alert_seq;return}   // no sound for alerts from before the page opened
+  if(s.alert_seq>lastAlert){lastAlert=s.alert_seq;
+    if(s.settings.sound!==false){try{const c=new AudioContext(),o=c.createOscillator();o.frequency.value=880;o.connect(c.destination);o.start();setTimeout(()=>{o.stop();c.close()},400)}catch(e){}}}
+}
+function actView(s){
+  $("actfile").textContent=s.home.replace(/[\\/]$/,"")+(s.home.includes("\\")?"\\":"/")+"activity";
+  $("act").innerHTML=s.activity.length?s.activity.map(e=>`<div class="${esc(e.kind)}"><time>${esc(new Date(e.at).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit",second:"2-digit"}))}</time><span class="k">${esc(e.kind.toUpperCase())}</span>${esc(e.text)}</div>`).join(""):"<span class='note'>Nothing yet. Each run, alert and paper fill appears here.</span>";
 }
 async function saveAp(){await api("/api/settings",{autopilot:$("ap").checked,check_minutes:$("apmin").value});refresh()}
-$("ap").onchange=saveAp;$("apmin").onchange=saveAp;
+$("ap").onchange=saveAp;
+$("snd").onchange=async()=>{await api("/api/settings",{sound:$("snd").checked});refresh()};$("apmin").onchange=saveAp;
 $("pm").onchange=async()=>{await api("/api/settings",{paper:$("pm").checked});refresh()};
 const rs=v=>"Rs "+Number(v||0).toLocaleString("en-IN",{maximumFractionDigits:2});
 function paperView(s){
