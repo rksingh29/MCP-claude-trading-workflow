@@ -128,3 +128,19 @@ def test_stale_token_flag(home):
 def test_connection_reports_missing_credentials():
     r = D.test_connection()
     assert r["ok"] is False and "credentials missing" in r["message"]
+
+
+def test_auto_login_option(monkeypatch):
+    from nse_mcp import dhan_auth as A
+    monkeypatch.setattr(A, "login", lambda *a, **k: {"expires": "2026-12-21T17:30", "client_id": "1000000001"})
+    st = D.save_auto_login("1000000001", "123456", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+    assert st["mode"] == "totp" and st["login"]["ok"] and "2026-12-21 17:30" in st["login"]["message"]
+    page_state = json.dumps(D.App().state())
+    assert "123456" not in page_state and "GEZDGNBV" not in page_state
+    st = D.forget_auto_login()
+    assert st["mode"] == "token"
+
+
+def test_auto_login_bad_pin_rejected():
+    with pytest.raises(ValueError):
+        D.save_auto_login("1000000001", "12", "GEZDGNBVGY3TQOJQ")

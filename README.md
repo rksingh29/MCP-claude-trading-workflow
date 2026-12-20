@@ -61,9 +61,19 @@ Download `nse-mcp-windows-x64.zip` from the [latest release](https://github.com/
 
 It also shows your settings, today's P&L, the latest ticket and your open journal trades. The page is served on 127.0.0.1 only, behind a one-time key in the link. Keep the black window open while you use it.
 
-Enter your Dhan client ID and access token in the dashboard's **Dhan connection** box. The token is saved only on your computer, in `%USERPROFILE%\.nse-trading\dhan.env`, and the page only ever shows its last 4 characters. Use **Test connection** to check it with one read-only call. Tokens expire daily, and the dashboard reminds you when the saved token is from an earlier day.
+**Dhan login: pick one of two options** in the dashboard's **Dhan connection** box.
+1. **Access token (paste daily).** Enter your client ID and the access token you generate on web.dhan.co. Tokens expire daily, and the dashboard reminds you when the saved token is from an earlier day.
+2. **Automatic login (PIN + TOTP).** Turn on TOTP for your Dhan account first, in the DhanHQ APIs section of web.dhan.co. Then enter your client ID, 6-digit PIN and TOTP secret once.
+   - nse-mcp computes the TOTP code itself and calls Dhan's `generateAccessToken` to get a token valid for 24 hours.
+   - It gets a new token whenever the current one is missing, about to expire, or rejected.
+   - The PIN and secret are stored in `%USERPROFILE%\.nse-trading\dhan_login.bin`, encrypted with Windows DPAPI for your Windows user. **Forget PIN and TOTP** deletes them.
+   - Together they are a full login to your Dhan account, so keep the PC locked.
+   - Dhan keeps one live token per client, so logging in here cancels a token you made by hand, and the other way round.
+   - Logins are throttled to one every 2 minutes.
 
-Claude Desktop reads the same file, so you can leave the `env` block out of its config. If you do set `env` there, it takes priority over the file. Steps you run from Claude Desktop also show up on the dashboard, because both read the same saved reports.
+   In Claude Desktop you can instead set `DHAN_CLIENT_ID`, `DHAN_PIN` and `DHAN_TOTP_SECRET` in the `env` block.
+
+The token is saved in `%USERPROFILE%\.nse-trading\dhan.env`, and the page only ever shows its last 4 characters. **Test connection** checks it with one read-only call. Claude Desktop reads the same file, so you can leave the `env` block out of its config. If you do set `env` there, it takes priority over the file. Steps you run from Claude Desktop also show up on the dashboard, because both read the same saved reports.
 
 Keep the whole folder together: the exe runs the skill scripts from its `_internal` folder. Windows SmartScreen may warn on first run because the exe isn't code-signed. Choose More info, then Run anyway.
 

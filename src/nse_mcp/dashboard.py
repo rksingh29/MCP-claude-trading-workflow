@@ -27,6 +27,7 @@ from nse_core.plan import home
 from nse_core.timeutil import IST, now_ist
 
 from . import __version__
+from . import dhan_auth
 from .registry import by_skill, discover
 from .runner import market_status, run_script, save_report
 from .workflows import Workflows
@@ -132,24 +133,12 @@ def _brief(tool: str, rep: dict) -> dict:
     return {k: ("ok" if v.get("ok") else v.get("error")) for k, v in steps.items() if isinstance(v, dict)}
 
 
-def env_file() -> Path:
-    """The dhan.env the skills read (same rule as nse_core.dhan_client)."""
-    return Path(os.environ.get("DHAN_ENV_FILE", str(Path.home() / ".nse-trading" / "dhan.env")))
-
-
-def read_env_file() -> dict:
-    p, out = env_file(), {}
-    if p.exists():
-        for line in p.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                out[k.strip()] = v.strip().strip('"').strip("'")
-    return out
+env_file = dhan_auth.env_file
+read_env_file = dhan_auth.read_env_file
 
 
 def save_credentials(client_id: str | None, token: str | None) -> dict:
-    """Write DHAN_CLIENT_ID / DHAN_ACCESS_TOKEN to dhan.env, keeping any other lines. Blank keeps the old value."""
+    """Option 1: client ID + the day's access token. Blank keeps the old value. Switches off automatic login."""
     cur = read_env_file()
     cid = (client_id or "").strip() or cur.get("DHAN_CLIENT_ID", "")
     tok = (token or "").strip() or cur.get("DHAN_ACCESS_TOKEN", "")
@@ -159,43 +148,64 @@ def save_credentials(client_id: str | None, token: str | None) -> dict:
         raise ValueError("the Dhan client ID is a number")
     if any(c.isspace() for c in tok) or len(tok) < 20:
         raise ValueError("that doesn't look like a Dhan access token")
-    cur.update(DHAN_CLIENT_ID=cid, DHAN_ACCESS_TOKEN=tok,
-               DHAN_TOKEN_SAVED_AT=now_ist().isoformat(timespec="seconds"))
-    p = env_file()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    body = "# Dhan API credentials for nse-mcp. Keep this file private.\n" + \
-        "".join(f"{k}={v}\n" for k, v in cur.items())
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(body, encoding="utf-8")
+    dhan_auth.update_env_file(DHAN_CLIENT_ID=cid, DHAN_ACCESS_TOKEN=tok, DHAN_AUTH_MODE="token",
+                              DHAN_TOKEN_SAVED_AT=now_ist().isoformat(timespec="seconds"),
+                              DHAN_TOKEN_SOURCE="manual", DHAN_TOKEN_EXPIRY=None)
+    return credential_status()
+
+
+def save_auto_login(client_id: str, pin: str, totp_secret: str) -> dict:
+    """Option 2: client ID + PIN + TOTP secret, stored encrypted; logs in right away to check them."""
+    dhan_auth.save_login(client_id, pin, totp_secret)
+    st = credential_status()
     try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, p)
+        info = dhan_auth.login()
+        st = credential_status()
+        st["login"] = {"ok": True, "message": f"Logged in. Token valid until {info['expires'].replace('T', ' ')} IST."}
+    except Exception as e:
+        st["login"] = {"ok": False, "message": f"Saved, but the login failed: {e}"}
+    return st
+
+
+def forget_auto_login() -> dict:
+    dhan_auth.forget_login()
     return credential_status()
 
 
 def credential_status() -> dict:
-    """What the page may know: whether credentials exist, where, the ID, and the token's last 4 characters."""
+    """What the page may know: mode, whether a token exists, the client ID, and the token's last 4 characters."""
     f = read_env_file()
     env_cid, env_tok = os.environ.get("DHAN_CLIENT_ID"), os.environ.get("DHAN_ACCESS_TOKEN")
+    try:
+        auto = dhan_auth.load_login()
+        auto_err = None
+    except Exception as e:
+        auto, auto_err = None, str(e)
     cid, tok = credentials()
     saved = f.get("DHAN_TOKEN_SAVED_AT")
-    stale = bool(saved) and saved[:10] != now_ist().date().isoformat()
-    return {"configured": bool(cid and tok), "client_id": cid, "token_hint": ("…" + tok[-4:]) if tok else None,
-            "file": str(env_file()), "token_saved_at": saved, "token_maybe_expired": stale,
-            "from_environment": bool(env_cid and env_tok)}
+    exp = dhan_auth.token_expiry(f)
+    stale = bool(tok) and dhan_auth.token_needs_refresh(f) if f.get("DHAN_ACCESS_TOKEN") else False
+    return {"mode": "totp" if auto else "token", "configured": bool((cid and tok) or auto),
+            "client_id": (auto or {}).get("client_id") or cid, "token_hint": ("…" + tok[-4:]) if tok else None,
+            "file": str(env_file()), "token_saved_at": saved,
+            "token_expires": exp.isoformat(timespec="minutes") if exp else None,
+            "token_maybe_expired": stale and not auto, "auto_source": (auto or {}).get("source"),
+            "auto_error": auto_err, "from_environment": bool(env_cid and env_tok)}
 
 
 def test_connection() -> dict:
-    """One read-only call (GET /fundlimit) to check the credentials."""
+    """In automatic mode, refresh the token if needed; then one read-only call (GET /fundlimit)."""
     from nse_core import portfolio as P
-    from nse_core.dhan_client import DhanAuthError, DhanClient, DhanError
+    from nse_core.dhan_client import DhanClient, DhanError
+    auth = dhan_auth.ensure_token()
+    if auth.get("mode") == "totp" and not auth.get("ok"):
+        return {"ok": False, "message": f"Automatic login failed: {auth.get('error')}"}
     try:
-        funds = P.normalise_funds(DhanClient().get("/fundlimit"))
-        return {"ok": True, "message": f"Connected. Available funds Rs {funds['available']:,.0f}."}
-    except DhanAuthError as e:
-        return {"ok": False, "message": str(e)}
+        over = dhan_auth.child_env_overrides()
+        c = DhanClient(over.get("DHAN_CLIENT_ID") or None, over.get("DHAN_ACCESS_TOKEN") or None)
+        funds = P.normalise_funds(c.get("/fundlimit"))
+        how = " (token generated automatically)" if auth.get("mode") == "totp" else ""
+        return {"ok": True, "message": f"Connected{how}. Available funds Rs {funds['available']:,.0f}."}
     except DhanError as e:
         return {"ok": False, "message": str(e)}
 
@@ -381,6 +391,11 @@ def make_handler(app: App):
                     return self._json(app.save_settings(body))
                 if u.path == "/api/credentials":
                     return self._json(save_credentials(body.get("client_id"), body.get("access_token")))
+                if u.path == "/api/credentials/auto":
+                    return self._json(save_auto_login(body.get("client_id", ""), body.get("pin", ""),
+                                                      body.get("totp_secret", "")))
+                if u.path == "/api/credentials/forget":
+                    return self._json(forget_auto_login())
                 if u.path == "/api/credentials/test":
                     return self._json(test_connection())
                 if u.path.startswith("/api/run/"):
@@ -454,6 +469,8 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;p
 pre{white-space:pre-wrap;font-size:12px;max-height:60vh;overflow:auto;background:var(--bg);padding:10px;border-radius:8px}
 dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink)}
 .note{font-size:13px;color:var(--muted)}
+.modes{margin:8px 0 2px}.radio{display:flex;gap:6px;align-items:center;color:var(--ink);font-size:14px;margin:2px 0}
+.radio input{width:auto}
 </style>
 </head>
 <body>
@@ -469,10 +486,25 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
     <div class="box" id="credbox">
       <h3>Dhan connection</h3>
       <div id="credstate" class="note"></div>
+      <div class="modes" role="radiogroup" aria-label="How to log in to Dhan">
+        <label class="radio"><input type="radio" name="mode" value="token"> Access token (paste daily)</label>
+        <label class="radio"><input type="radio" name="mode" value="totp"> Automatic login (PIN + TOTP)</label>
+      </div>
       <label for="cid">Client ID</label><input id="cid" inputmode="numeric" autocomplete="off">
-      <label for="tok">Access token</label><input id="tok" type="password" autocomplete="off" placeholder="paste today's token">
-      <p class="note">Generate a token on web.dhan.co → My Profile → Access DhanHQ APIs. Tokens expire daily. Saved only on this computer, in <span id="credfile"></span>.</p>
-      <p><button id="credsave">Save</button> <button class="ghost" id="credtest">Test connection</button></p>
+      <div id="m-token">
+        <label for="tok">Access token</label><input id="tok" type="password" autocomplete="off" placeholder="paste today's token">
+        <p class="note">Generate it on web.dhan.co → My Profile → Access DhanHQ APIs. It expires daily.</p>
+      </div>
+      <div id="m-totp" hidden>
+        <label for="pin">Dhan PIN (6 digits)</label><input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="6">
+        <label for="sec">TOTP secret</label><input id="sec" type="password" autocomplete="off" placeholder="from Dhan's TOTP setup">
+        <p class="note">Set up TOTP on web.dhan.co (DhanHQ APIs section) first. nse-mcp then logs in once a day by itself.
+        The PIN and secret stay on this PC, encrypted for your Windows user, and are never shown again.
+        They are a full login to your Dhan account: keep this PC locked.</p>
+      </div>
+      <p class="note">Saved only on this computer, in <span id="credfile"></span>.</p>
+      <p><button id="credsave">Save</button> <button class="ghost" id="credtest">Test connection</button>
+         <button class="ghost" id="credforget" hidden>Forget PIN and TOTP</button></p>
       <div id="credmsg" class="note"></div>
     </div>
     <div class="box">
@@ -518,10 +550,18 @@ async function refresh(){
   $("clock").textContent=new Date(s.now).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",weekday:"short",hour:"2-digit",minute:"2-digit",day:"numeric",month:"short"})+" IST";
   $("market").textContent="NSE "+s.market.replace("_","-");
   const c=s.credentials;
-  $("creds").textContent=c.configured?(c.token_maybe_expired?"Dhan token saved on an earlier day: paste today's token":"Dhan set up for client "+c.client_id):"Dhan not set up: enter your client ID and token";
-  $("creds").style.color=c.configured&&!c.token_maybe_expired?"":"var(--warn)";
+  const fmtT=t=>new Date(t).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});
+  $("creds").textContent=!c.configured?"Dhan not set up: open Dhan connection on the right":
+    c.mode==="totp"?"Dhan: automatic login for client "+c.client_id:
+    c.token_maybe_expired?"Dhan token is from an earlier day: paste today's token":"Dhan set up for client "+c.client_id;
+  $("creds").style.color=c.configured&&!c.token_maybe_expired&&!c.auto_error?"":"var(--warn)";
   $("credfile").textContent=c.file;
-  $("credstate").textContent=c.configured?`Client ${c.client_id}, token ${c.token_hint}`+(c.token_saved_at?` saved ${new Date(c.token_saved_at).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})}`:"")+(c.from_environment?" (from environment variables, which win over this file)":""):"Not set up yet.";
+  $("credstate").textContent=!c.configured?"Not set up yet.":
+    (c.mode==="totp"?`Automatic login (${c.auto_source}). `:"Access token mode. ")+
+    (c.token_hint?`Current token ${c.token_hint}`+(c.token_expires?`, valid until ${fmtT(c.token_expires)}`:c.token_saved_at?`, saved ${fmtT(c.token_saved_at)}`:""):"No token yet.")+
+    (c.from_environment?" Claude Desktop's env block also sets a token.":"")+(c.auto_error?" "+c.auto_error:"");
+  forgetBtn(c.mode==="totp");
+  if(!modeSet){setMode(c.mode);modeSet=true}
   if(!$("cid").value&&c.client_id)$("cid").value=c.client_id;
   $("ver").textContent="nse-mcp "+s.version;
   if(!filled){for(const k of["capital","symbols","risk_pct","underlying","universe"])$(k).value=s.settings[k]??"";filled=true}
@@ -551,11 +591,23 @@ document.addEventListener("click",async e=>{
 });
 $("dlgX").onclick=()=>$("dlg").close();
 $("save").onclick=async()=>{const b={};for(const k of["capital","symbols","risk_pct","underlying","universe"])b[k]=$(k).value;await api("/api/settings",b);$("saved").textContent="Saved";setTimeout(()=>$("saved").textContent="",1500)};
+let modeSet=false;
+function mode(){return document.querySelector("input[name=mode]:checked")?.value||"token"}
+function setMode(m){document.querySelector(`input[name=mode][value=${m}]`).checked=true;$("m-token").hidden=m!=="token";$("m-totp").hidden=m!=="totp"}
+function forgetBtn(show){$("credforget").hidden=!show}
+document.querySelectorAll("input[name=mode]").forEach(r=>r.onchange=()=>setMode(mode()));
+function say(ok,msg){$("credmsg").style.color=ok?"var(--done)":"var(--fail)";$("credmsg").textContent=msg}
 $("credsave").onclick=async()=>{
-  const r=await api("/api/credentials",{client_id:$("cid").value,access_token:$("tok").value});
-  $("credmsg").style.color=r.error?"var(--fail)":"";$("credmsg").textContent=r.error||"Saved.";
-  if(!r.error){$("tok").value="";refresh()}
+  $("credmsg").style.color="";$("credmsg").textContent="Saving…";
+  const r=mode()==="totp"
+    ?await api("/api/credentials/auto",{client_id:$("cid").value,pin:$("pin").value,totp_secret:$("sec").value})
+    :await api("/api/credentials",{client_id:$("cid").value,access_token:$("tok").value});
+  if(r.error){say(false,r.error);return}
+  $("tok").value="";$("pin").value="";$("sec").value="";
+  if(r.login)say(r.login.ok,r.login.message);else say(true,"Saved.");
+  refresh();
 };
+$("credforget").onclick=async()=>{await api("/api/credentials/forget",{});setMode("token");say(true,"PIN and TOTP secret removed from this PC.");refresh()};
 $("credtest").onclick=async()=>{
   $("credmsg").style.color="";$("credmsg").textContent="Checking…";
   const r=await api("/api/credentials/test",{});
