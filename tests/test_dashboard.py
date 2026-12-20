@@ -1,0 +1,96 @@
+"""Workflow dashboard: step status, state, auth and running a step."""
+import json
+import threading
+import time as _time
+import urllib.request
+from datetime import datetime
+from http.server import ThreadingHTTPServer
+
+import pytest
+
+from nse_core.timeutil import IST
+from nse_mcp import dashboard as D
+from nse_mcp.runner import save_report
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("NSE_TRADING_HOME", str(tmp_path))
+    monkeypatch.setenv("NSE_JOURNAL", str(tmp_path / "journal.csv"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("DHAN_CLIENT_ID", raising=False)
+    monkeypatch.delenv("DHAN_ACCESS_TOKEN", raising=False)
+    return tmp_path
+
+
+MON = datetime(2026, 12, 21, 10, 0, tzinfo=IST)
+
+
+@pytest.mark.parametrize("sid,now,expected", [
+    ("pre-open", MON, "missed"), ("open", MON, "now"), ("close", MON, "upcoming"),
+    ("log", MON, "when needed"), ("pre-open", datetime(2026, 12, 20, 10, 0, tzinfo=IST), "rest"),
+])
+def test_step_status(sid, now, expected):
+    from nse_mcp.runner import market_status
+    assert D.step_status(D.STEP_BY_ID[sid], now, None, False, market_status(now)) == expected
+
+
+def test_step_status_done_running_failed():
+    st = D.STEP_BY_ID["open"]
+    assert D.step_status(st, MON, {"summary": {}}, False, "open") == "done"
+    assert D.step_status(st, MON, {"ok": False}, False, "open") == "failed"
+    assert D.step_status(st, MON, None, True, "open") == "running"
+
+
+def test_state_reads_todays_reports():
+    save_report("morning_routine", {"generated_at": "x", "summary": {"decision": "ALLOW", "size_factor": 0.5},
+                                    "steps": {"vix": {"ok": False, "error": "no Dhan"}, "levels": {"NIFTY": {"ok": True}}}})
+    app = D.App()
+    s = app.state()
+    pre = next(x for x in s["steps"] if x["id"] == "pre-open")
+    assert pre["status"] == "done" and pre["brief"]["decision"] == "ALLOW"
+    assert pre["failed_parts"] == ["vix: no Dhan"]
+    assert s["dhan_credentials"] is False and s["open_trades"] == []
+
+
+def test_settings_roundtrip():
+    app = D.App()
+    s = app.save_settings({"capital": "500000", "symbols": "nifty"})
+    assert s["capital"] == 500000 and s["symbols"] == "NIFTY" and app.settings()["capital"] == 500000
+
+
+def test_pre_open_needs_capital():
+    app = D.App()
+    app.start("pre-open", {})
+    for _ in range(50):
+        if "pre-open" not in app.running:
+            break
+        _time.sleep(0.05)
+    assert "capital" in app.errors["pre-open"]
+
+
+def test_http_requires_key_and_localhost():
+    app = D.App()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), D.make_handler(app))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(base + "/api/state")
+        assert e.value.code == 403
+        page = urllib.request.urlopen(f"{base}/?k={app.key}").read().decode()
+        assert "Today's trading workflow" in page and app.key in page
+        st = json.loads(urllib.request.urlopen(f"{base}/api/state?k={app.key}").read())
+        assert [x["id"] for x in st["steps"]] == [s[0] for s in D.STEPS]
+        req = urllib.request.Request(f"{base}/api/run/nope?k={app.key}", data=b"{}", method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req)
+        assert e.value.code == 404
+        form = urllib.request.Request(f"{base}/api/run/weekly?k={app.key}", data=b"x=1", method="POST",
+                                      headers={"Content-Type": "application/x-www-form-urlencoded"})
+        with pytest.raises(urllib.error.HTTPError) as e:  # cross-site form posts are refused
+            urllib.request.urlopen(form)
+        assert e.value.code == 403
+    finally:
+        srv.shutdown()

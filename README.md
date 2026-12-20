@@ -55,6 +55,14 @@ Download `nse-mcp-windows-x64.zip` from the [latest release](https://github.com/
   }
 }
 ```
+**See the workflow:** double-click `nse-mcp.exe` (or run `nse-mcp.exe --dashboard`). It opens a local page in your browser that shows today's steps in order: Before the open, Scan and plan, Log the trade, In the trade, After the close, and the weekly and monthly reviews. Each step shows:
+- its time window in IST and its status (Now, Done, Missed, Later)
+- the key results of its last run (decision, size factor, ticket, exit actions) and a Run button
+
+It also shows your settings, today's P&L, the latest ticket and your open journal trades. The page is served on 127.0.0.1 only, behind a one-time key in the link. Keep the black window open while you use it.
+
+For the dashboard, put your Dhan credentials in `%USERPROFILE%\.nse-trading\dhan.env` as `DHAN_CLIENT_ID=...` and `DHAN_ACCESS_TOKEN=...` lines. Claude Desktop takes them from its config instead. Steps you run from Claude Desktop also show up on the dashboard, because both read the same saved reports.
+
 Keep the whole folder together: the exe runs the skill scripts from its `_internal` folder. Windows SmartScreen may warn on first run because the exe isn't code-signed. Choose More info, then Run anyway.
 
 ### Upgrading

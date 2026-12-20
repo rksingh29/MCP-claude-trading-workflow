@@ -41,5 +41,22 @@ async def main(exe: str) -> int:
     return failed
 
 
+def dashboard(exe: str) -> int:
+    """Start the dashboard, read its URL from the first line, and fetch the state."""
+    import subprocess
+    import urllib.request
+    home = tempfile.mkdtemp()
+    p = subprocess.Popen([exe, "--dashboard", "--no-browser", "--port", "8799"], stdout=subprocess.PIPE, text=True,
+                         env={**os.environ, "NSE_TRADING_HOME": home})
+    try:
+        url = p.stdout.readline().split(": ", 1)[1].strip()
+        key = url.split("k=", 1)[1]
+        st = json.loads(urllib.request.urlopen(url.split("/?")[0] + "/api/state?k=" + key, timeout=30).read())
+        print("dashboard", len(st["steps"]), "steps, market", st["market"])
+        return 0 if len(st["steps"]) == 7 else 1
+    finally:
+        p.terminate()
+
+
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main(sys.argv[1])))
+    sys.exit(asyncio.run(main(sys.argv[1])) + dashboard(sys.argv[1]))

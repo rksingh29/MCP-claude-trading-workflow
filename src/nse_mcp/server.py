@@ -159,7 +159,15 @@ def main(argv=None):
     ap.add_argument("--version", action="version", version=f"nse-mcp {__version__}")
     ap.add_argument("--check-update", action="store_true", help="compare this version with the latest GitHub release")
     ap.add_argument("--upgrade", action="store_true", help="download and install the latest release")
+    ap.add_argument("--dashboard", action="store_true", help="open the workflow dashboard in your browser")
+    ap.add_argument("--port", type=int, default=8765, help="dashboard port (default 8765)")
+    ap.add_argument("--no-browser", action="store_true", help="with --dashboard: don't open a browser")
     a = ap.parse_args(argv)
+    # Started by hand (double-click or a terminal, no arguments): show the dashboard, not a silent MCP server.
+    interactive = not argv and sys.stdin is not None and sys.stdin.isatty()
+    if a.dashboard or interactive:
+        from .dashboard import serve
+        return serve(a.port, open_browser=not a.no_browser)
     if a.check_update or a.upgrade:
         from .upgrade import main_cli
         return main_cli("upgrade" if a.upgrade else "check")
