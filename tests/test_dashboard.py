@@ -18,6 +18,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("NSE_TRADING_HOME", str(tmp_path))
     monkeypatch.setenv("NSE_JOURNAL", str(tmp_path / "journal.csv"))
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Path.home() on Windows
+    monkeypatch.setenv("DHAN_ENV_FILE", str(tmp_path / ".nse-trading" / "dhan.env"))
     monkeypatch.delenv("DHAN_CLIENT_ID", raising=False)
     monkeypatch.delenv("DHAN_ACCESS_TOKEN", raising=False)
     return tmp_path
