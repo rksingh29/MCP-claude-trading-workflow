@@ -96,7 +96,7 @@ def step_status(step, now: datetime, report: dict | None, running: bool, market:
     _, _, _, window, cadence, _ = step
     if running:
         return "running"
-    if report:
+    if report and not (report.get("summary") or {}).get("idle"):
         return "failed" if report.get("ok") is False else "done"
     if cadence != "daily":
         return "due" if (cadence == "weekly" and now.weekday() >= 4) or (cadence == "monthly" and now.day >= 25) else "upcoming"
@@ -123,7 +123,7 @@ def _brief(tool: str, rep: dict) -> dict:
         return {k: s.get(k) for k in ("instrument", "result", "why", "symbol", "verdict", "risk_check", "ticket",
                                       "paper_trade", "states") if s.get(k) not in (None, {}, "")}
     if tool == "check_trade":
-        b = {k: s.get(k) for k in ("actions", "day_pnl", "oi_read", "warnings") if s.get(k) not in (None, [])}
+        b = {k: s.get(k) for k in ("actions", "day_pnl", "oi_read", "oi_note", "warnings") if s.get(k) not in (None, [])}
         if s.get("paper") and s.get("source") != "paper":
             b["paper"] = s["paper"].get("checked")
         if s.get("paper", {}).get("closed"):
@@ -132,6 +132,8 @@ def _brief(tool: str, rep: dict) -> dict:
     if tool == "end_of_day":
         return {k: v for k, v in s.items() if v not in (None, [], "")}
     if tool == "log_trade":
+        if s.get("idle"):
+            return {"note": s.get("note")}
         return rep.get("result") or {"error": rep.get("error")}
     if s:
         return s
@@ -222,7 +224,7 @@ def _failed_parts(rep: dict) -> list[str]:
     for k, v in (rep.get("steps") or {}).items():
         items = v.items() if isinstance(v, dict) and "ok" not in v else [(k, v)]
         for name, r in items:
-            if isinstance(r, dict) and r.get("ok") is False:
+            if isinstance(r, dict) and r.get("ok") is False and not r.get("expected"):
                 out.append(f"{name}: {r.get('error') or 'failed'}")
     return out
 
@@ -237,6 +239,7 @@ class App:
         self.lock = threading.Lock()
         self.autopilot_info: dict = {"on": False, "last": None, "next": None}
         self.paper_busy = False
+        self.notes: dict[str, str] = {}
 
     # ---- settings ----------------------------------------------------------
     def settings_path(self) -> Path:
@@ -282,7 +285,7 @@ class App:
             path, rep = got if got else (None, None)
             steps.append({"id": sid, "title": title, "tool": tool, "window": window, "cadence": cadence, "what": what,
                           "status": step_status(st, now, rep, sid in self.running, market),
-                          "error": self.errors.get(sid),
+                          "error": self.errors.get(sid), "note": self.notes.get(sid),
                           "last_run": rep.get("generated_at") if rep else None,
                           "data_delay": rep.get("data_delay") if rep else None,
                           "report": path.name if path else None,
@@ -299,7 +302,7 @@ class App:
                 "credentials": credential_status(), "settings": self.settings(),
                 "session": self.wf.session(), "ticket": self.wf.ticket() if (home() / "plan.json").exists() else None,
                 "steps": steps, "open_trades": open_trades, "autopilot": self.autopilot_info,
-                "paper": PT.status(now), "paper_busy": self.paper_busy,
+                "paper": PT.status(now), "paper_busy": self.paper_busy, "unlogged": self.unlogged(),
                 "today": {"closed": len(closed_today),
                           "net_pnl_rs": round(sum(float(r["net_pnl"]) for r in closed_today), 2)}}
 
@@ -312,6 +315,7 @@ class App:
                 return {"started": False, "why": "already running"}
             self.running[sid] = now_ist().isoformat(timespec="seconds")
             self.errors.pop(sid, None)
+            self.notes.pop(sid, None)
         threading.Thread(target=self._run, args=(sid, params), daemon=True).start()
         return {"started": True}
 
@@ -327,6 +331,11 @@ class App:
                 self.wf.scan_and_plan(cap, symbols=s["symbols"], risk_pct=float(s["risk_pct"]), save=True,
                                       paper=bool(s.get("paper")))
             elif sid == "log":
+                if not (home() / "plan.json").exists():
+                    save_report("log_trade", {"generated_at": now_ist().isoformat(timespec="seconds"), "summary": {
+                        "idle": True, "note": "No plan yet, so nothing to log. Scan and plan writes one; a position you "
+                                              "opened yourself in Dhan can be logged from the Not in your journal box."}})
+                    return
                 res = self.wf.log_trade(True)
                 save_report("log_trade", res)
                 if not res.get("ok"):
@@ -400,6 +409,20 @@ class App:
                 self.autopilot_tick()
             except Exception:
                 traceback.print_exc()
+
+    def unlogged(self) -> list[dict]:
+        """Dhan positions missing from the journal, from today's latest In the trade check."""
+        got = latest_report("check_trade", _since("daily", now_ist()))
+        return ((got[1].get("summary") or {}).get("unlogged") or []) if got else []
+
+    def log_dhan(self, body: dict) -> dict:
+        if body.get("stop") in (None, ""):
+            return {"ok": False, "error": "enter a stop"}
+        res = self.wf.log_unlogged(str(body.get("security_id") or ""), float(body["stop"]),
+                                   body.get("target") or None)
+        if res.get("ok"):
+            self.start("in-trade", {})  # re-check so the card shows the stop at once
+        return res
 
     # ---- paper trading (simulated; never an order) ----------------------------
     def paper(self, action: str, body: dict) -> dict:
@@ -487,6 +510,8 @@ def make_handler(app: App):
                     return self._json(forget_auto_login())
                 if u.path == "/api/credentials/test":
                     return self._json(test_connection())
+                if u.path == "/api/journal/log-dhan":
+                    return self._json(app.log_dhan(body))
                 if u.path.startswith("/api/paper/"):
                     return self._json(app.paper(u.path.rsplit("/", 1)[-1], body))
                 if u.path.startswith("/api/run/"):
@@ -578,6 +603,9 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
 <main>
   <section class="timeline" id="steps" aria-live="polite"></section>
   <aside>
+    <div class="box" id="unlogbox" hidden><h3>Not in your journal</h3>
+      <p class="note">Open at Dhan but not logged, so the exit manager has no stop for it. Enter your stop to log it.</p>
+      <div id="unlog"></div><div id="unlogmsg" class="note"></div></div>
     <div class="box" id="apbox">
       <h3>Autopilot</h3>
       <label class="radio"><input type="checkbox" id="ap"> Run the steps on schedule</label>
@@ -686,6 +714,7 @@ async function refresh(){
   $("apstate").textContent=s.settings.autopilot?("On."+(s.autopilot.last?" Last started "+(s.autopilot.started||[]).join(", ")+" at "+new Date(s.autopilot.last).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit"})+".":"")+(s.market==="weekend"||s.market==="holiday"?" Market closed today, so nothing runs.":"")):"Off: run each step with its button.";
   alertOnActions(s);
   paperView(s);
+  unlogView(s);
   $("steps").innerHTML=s.steps.map(st=>{
     const when=st.window?st.window[0]+"–"+st.window[1]+" IST":st.cadence==="daily"?"":st.cadence;
     const last=st.last_run?"Last run "+new Date(st.last_run).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit"})+(st.data_delay&&st.data_delay!=="n/a"?" · data "+st.data_delay:""):"";
@@ -697,6 +726,7 @@ async function refresh(){
       <div class="what">${esc(st.what)}</div>
       ${last?`<div class="when">${esc(last)}</div>`:""}
       ${st.error?`<div class="err">${esc(st.error)}</div>`:""}
+      ${st.note?`<div class="note">${esc(st.note)}</div>`:""}
       ${st.failed_parts.length?`<div class="err">Did not run cleanly: ${st.failed_parts.map(esc).join("<br>")}</div>`:""}
       ${brief(st.brief)}</article>`}).join("");
   $("today").innerHTML=`<div>Closed trades: <b>${s.today.closed}</b> · Net P&L: <b>Rs ${Number(s.today.net_pnl_rs).toLocaleString("en-IN")}</b></div>`+
@@ -738,6 +768,21 @@ function paperView(s){
 }
 async function paperAct(action,body){$("papermsg").textContent="Working…";const r=await api("/api/paper/"+action,body);
   $("papermsg").style.color=r.ok===false||r.error?"var(--fail)":"";$("papermsg").textContent=r.error||(action==="take"?`Paper trade taken: ${r.side} ${r.qty} ${r.contract} at ${r.entry} (${r.fill}).`:action==="close"&&r.closed?`Closed at ${r.closed.exit}: ${rs(r.closed.net_pnl)} net.`:"Done.");refresh()}
+let unlogKey="";
+function unlogView(s){
+  const u=s.unlogged||[];$("unlogbox").hidden=!u.length;
+  const key=u.map(x=>x.security_id).join(",");if(key===unlogKey)return;unlogKey=key;
+  $("unlog").innerHTML=u.map(x=>`<div class="ptrade"><b>${esc(x.side)} ${esc(x.qty)} ${esc(x.contract)}</b> at ${esc(x.entry)}
+    <div class="row"><label style="margin:0;flex:1">Stop<input id="us-${esc(x.security_id)}" inputmode="decimal" placeholder="${x.side==="short"?"above":"below"} ${esc(x.entry)}"></label>
+    <label style="margin:0;flex:1">Target<input id="ut-${esc(x.security_id)}" inputmode="decimal" placeholder="optional"></label></div>
+    <p><button data-unlog="${esc(x.security_id)}">Log with this stop</button></p></div>`).join("");
+}
+document.addEventListener("click",async e=>{const b=e.target.closest("[data-unlog]");if(!b)return;const id=b.dataset.unlog;
+  b.disabled=true;$("unlogmsg").textContent="Logging…";
+  const r=await api("/api/journal/log-dhan",{security_id:id,stop:$("us-"+id).value,target:$("ut-"+id).value});
+  b.disabled=false;$("unlogmsg").style.color=r.ok?"var(--done)":"var(--fail)";
+  $("unlogmsg").textContent=r.ok?`Logged ${r.contract} with stop ${r.stop}. Re-checking the trade…`:(r.error||"failed");
+  if(r.ok){unlogKey="";refresh()}});
 $("papertake").onclick=()=>paperAct("take",{});
 document.addEventListener("click",e=>{const b=e.target.closest("[data-pclose]");if(b&&confirm("Close this paper trade at the live price?"))paperAct("close",{id:b.dataset.pclose})});
 let modeSet=false;

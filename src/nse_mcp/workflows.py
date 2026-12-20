@@ -252,6 +252,10 @@ class Workflows:
                 used = "dhan"
                 steps["exit"] = self.run("nse-exit-manager", ["--positions", pos_file, "--live", "--update"])
             summary["day_pnl"] = (pf.get("result") or {}).get("day_pnl")
+            unlogged = [{k: x.get(k) for k in ("security_id", "contract", "instrument", "side", "qty", "entry", "stop")}
+                        for x in exits or [] if str(x.get("id", "")).startswith("dhan-")]
+            if unlogged:
+                summary["unlogged"] = unlogged
             if (pf.get("result") or {}).get("warnings"):
                 summary["warnings"] = pf["result"]["warnings"]
         paper_res = self.paper_check(save=False) if PT.open_positions() else None
@@ -266,12 +270,42 @@ class Workflows:
             steps["exit"] = self.run("nse-exit-manager", args)
             used = "plan"
         steps["oi"] = self.run("nse-intraday-oi-monitor", ["futures", "--underlying", underlying])
+        if not steps["oi"].get("ok") and market_status() != "open":
+            # outside market hours there are no fresh intraday OI bars: that is expected, not a failure
+            steps["oi"]["expected"] = True
+            summary["oi_note"] = "no intraday OI outside market hours"
         ex = steps["exit"].get("result") or []
         summary.update(source=used, actions=[{k: r.get(k) for k in ("id", "contract", "ltp", "action", "reason", "new_stop")}
                                              for r in ex] if isinstance(ex, list) else ex,
                        oi_read=(steps["oi"].get("result") or {}).get("read") or (steps["oi"].get("result") or {}).get("recent"),
                        square_off="15:15 IST")
         return self._envelope("check_trade", True, steps, summary, save)
+
+    def log_unlogged(self, security_id: str, stop: float, target: float | None = None) -> dict:
+        """Journal a position that is open at Dhan but not in the journal, with your stop (and target).
+        Reads the position fresh from Dhan, so quantity and average price are the broker's."""
+        pf = self.run("nse-portfolio", ["positions"])
+        exits = (pf.get("result") or {}).get("exit_positions") if pf.get("ok") else None
+        if exits is None:
+            return {"ok": False, "error": f"could not read Dhan positions: {pf.get('error')}"}
+        pos = next((x for x in exits if str(x.get("security_id")) == str(security_id)), None)
+        if not pos:
+            return {"ok": False, "error": f"no open Dhan position with security id {security_id}"}
+        if not str(pos.get("id", "")).startswith("dhan-"):
+            return {"ok": False, "error": f"{pos.get('contract')} is already in the journal ({pos.get('id')})"}
+        stop, entry, side = float(stop), float(pos["entry"]), pos["side"]
+        if (stop >= entry) if side == "long" else (stop <= entry):
+            return {"ok": False, "error": f"for a {side} position the stop must be {'below' if side == 'long' else 'above'} "
+                                          f"the entry {entry}"}
+        contract = str(pos["contract"])
+        args = ["add", "--underlying", contract.split("-")[0].split(" ")[0], "--instrument", pos["instrument"],
+                "--contract", contract, "--side", side, "--qty", int(pos["qty"]), "--entry", entry, "--stop", stop,
+                "--tags", f"sid:{security_id}", "--setup", "logged from Dhan"]
+        if target not in (None, ""):
+            args += ["--target", float(target)]
+        res = self.run("nse-trade-journal", args)
+        return {"ok": bool(res.get("ok")), "contract": contract, "side": side, "qty": pos["qty"], "entry": entry,
+                "stop": stop, "error": res.get("error"), "result": res.get("result")}
 
     # ---- paper trading: simulated fills, no orders -----------------------------------
     def _exit_check(self, pos_file: Path, update: bool) -> dict:

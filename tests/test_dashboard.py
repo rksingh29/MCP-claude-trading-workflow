@@ -189,3 +189,43 @@ def test_paper_mode_setting_and_state():
     assert app.paper("take", {})["ok"] is False  # no plan yet
     with pytest.raises(KeyError):
         app.paper("buy", {})
+
+
+def test_log_without_plan_is_a_note_not_a_failure():
+    save_report("log_trade", {"ok": False, "error": "FileNotFoundError: no plan"})
+    app = D.App()
+    app._run("log", {})
+    st = next(x for x in app.state()["steps"] if x["id"] == "log")
+    assert st["status"] in ("when needed", "rest") and st["error"] is None
+    assert "nothing to log" in st["brief"]["note"]
+
+
+def test_expected_oi_gap_is_not_a_failed_part():
+    rep = {"steps": {"oi": {"ok": False, "error": "need at least 2 bars", "expected": True},
+                     "exit": {"ok": False, "error": "boom"}}}
+    assert D._failed_parts(rep) == ["exit: boom"]
+
+
+def test_unlogged_from_check_and_log_with_stop(monkeypatch):
+    save_report("check_trade", {"generated_at": "x", "summary": {"unlogged": [
+        {"security_id": "64101", "contract": "NIFTY-Dec2026-25950-CE", "side": "short", "qty": 65, "entry": 139.9}]}})
+    app = D.App()
+    assert app.unlogged()[0]["security_id"] == "64101"
+    assert app.log_dhan({"security_id": "64101"})["error"] == "enter a stop"
+    calls = []
+
+    def fake(script, args, **kw):
+        calls.append((kw["name"], [str(a) for a in args]))
+        if kw["name"] == "portfolio":
+            return {"ok": True, "result": {"exit_positions": [
+                {"id": "dhan-64101", "security_id": "64101", "contract": "NIFTY-Dec2026-25950-CE",
+                 "instrument": "option", "side": "short", "qty": 65, "entry": 139.9}]}}
+        return {"ok": True, "result": {"id": "t1"}}
+    app.wf.run_script = fake
+    monkeypatch.setattr(app, "start", lambda sid, p: {"started": True})
+    assert "above the entry" in app.log_dhan({"security_id": "64101", "stop": 120})["error"]
+    r = app.log_dhan({"security_id": "64101", "stop": 175, "target": 60})
+    assert r["ok"] and r["stop"] == 175
+    j = calls[-1][1]
+    assert calls[-1][0] == "trade_journal" and j[:3] == ["add", "--underlying", "NIFTY"]
+    assert "--tags" in j and "sid:64101" in j and j[-2:] == ["--target", "60.0"]
