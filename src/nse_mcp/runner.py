@@ -1,0 +1,113 @@
+"""Run a skill script in a subprocess and wrap its output with generated_at / data_delay.
+
+Scripts run as `python <script> <args> --json` with the server's environment
+(DHAN_* from the MCP client's env block). A subprocess keeps every script's
+stdout away from the MCP stdio channel and keeps the scripts exactly as they
+run from the command line.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, time
+from pathlib import Path
+
+from nse_core import contracts
+from nse_core.plan import home
+from nse_core.timeutil import IST, MARKET_CLOSE, MARKET_OPEN, now_ist
+
+TIMEOUT = int(os.environ.get("NSE_MCP_TIMEOUT", "600"))
+PRE_OPEN = time(9, 0)
+
+
+def market_status(now: datetime | None = None) -> str:
+    """open | pre_open | closed | holiday | weekend (IST, NSE cash/F&O hours)."""
+    now = (now or now_ist()).astimezone(IST)
+    d = now.date()
+    if d.weekday() >= 5:
+        return "weekend"
+    try:
+        if d in contracts.load_holidays():
+            return "holiday"
+    except Exception:
+        pass
+    t = now.time()
+    if MARKET_OPEN <= t <= MARKET_CLOSE:
+        return "open"
+    if PRE_OPEN <= t < MARKET_OPEN:
+        return "pre_open"
+    return "closed"
+
+
+def data_delay(uses_market_data: bool, now: datetime | None = None) -> str:
+    """real-time while the market is open; stalled (last close / last tick) otherwise; n/a for offline tools."""
+    if not uses_market_data:
+        return "n/a"
+    return "real-time" if market_status(now) == "open" else "stalled"
+
+
+def _scrub(text: str) -> str:
+    tok = os.environ.get("DHAN_ACCESS_TOKEN")
+    if tok and len(tok) > 8:
+        text = text.replace(tok, "***")
+    return re.sub(r"(access-token['\"]?\s*[:=]\s*['\"]?)[\w.\-]+", r"\1***", text)
+
+
+def report_name(name: str, now: datetime | None = None, ext: str = "json") -> str:
+    now = now or now_ist()
+    return f"{now.strftime('%Y-%m-%d_%H%M')}_{re.sub(r'[^A-Za-z0-9_-]+', '-', name)}.{ext}"
+
+
+def save_report(name: str, payload: dict, now: datetime | None = None) -> Path:
+    out = home() / "reports" / report_name(name, now)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    return out
+
+
+def run_script(script: Path, args: list[str] | None = None, *, json_flag: bool = True,
+               uses_market_data: bool = False, name: str | None = None, save: bool = False,
+               timeout: int | None = None) -> dict:
+    """Run one skill script; return {tool, generated_at, data_delay, ok, result|text, ...}."""
+    args = [str(a) for a in (args or [])]
+    if json_flag and "--json" not in args:
+        args.append("--json")
+    cwd = home()
+    cwd.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    started = now_ist()
+    name = name or script.stem
+    out: dict = {"tool": name, "generated_at": started.isoformat(timespec="seconds"),
+                 "data_delay": data_delay(uses_market_data, started), "market": market_status(started),
+                 "command": f"{script.parent.parent.name}/scripts/{script.name} " + " ".join(args)}
+    try:
+        proc = subprocess.run([sys.executable, str(script), *args], cwd=str(cwd), env=env,
+                              capture_output=True, text=True, timeout=timeout or TIMEOUT)
+    except subprocess.TimeoutExpired:
+        out.update(ok=False, error=f"timed out after {timeout or TIMEOUT}s")
+        return out
+    stdout, stderr = _scrub(proc.stdout or ""), _scrub(proc.stderr or "")
+    out["ok"] = proc.returncode == 0
+    parsed = None
+    s = stdout.strip()
+    if s[:1] in ("{", "["):
+        try:
+            parsed = json.loads(s)
+        except ValueError:
+            parsed = None
+    if parsed is not None:
+        out["result"] = parsed
+    elif s:
+        out["text"] = s
+    if stderr.strip():
+        out["stderr"] = stderr.strip()[-4000:]
+    if not out["ok"]:
+        out["error"] = (stderr.strip().splitlines() or [f"exit code {proc.returncode}"])[-1]
+    if save:
+        out["report_path"] = str(save_report(name, out, started))
+    return out

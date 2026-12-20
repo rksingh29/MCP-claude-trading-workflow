@@ -1,0 +1,78 @@
+# MCP-claude-trading-workflow (`nse-mcp`)
+
+An MCP server for [claude-trading-skills-nse](https://github.com/rksingh29/claude-trading-skills-nse): every NSE skill becomes a tool, and the daily trading routine becomes a handful of workflow tools and prompts. It runs in Claude Desktop, Claude Code or any MCP client.
+
+**Read-only by construction.** The skills' Dhan client calls only an allowlist of data and portfolio endpoints. It refuses orders, exit-all and position convert before any request leaves your machine. You place every order yourself in Dhan.
+
+The skills are installed as a dependency from their own repo, not copied here.
+
+## Install
+Needs [uv](https://docs.astral.sh/uv/).
+```bash
+uvx --from git+https://github.com/rksingh29/MCP-claude-trading-workflow nse-mcp --list-tools
+```
+
+**Claude Desktop** (`claude_desktop_config.json`):
+```json
+{
+  "mcpServers": {
+    "nse": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/rksingh29/MCP-claude-trading-workflow", "nse-mcp"],
+      "env": {
+        "DHAN_CLIENT_ID": "your-client-id",
+        "DHAN_ACCESS_TOKEN": "today's-access-token"
+      }
+    }
+  }
+}
+```
+
+**Claude Code:**
+```bash
+claude mcp add nse -e DHAN_CLIENT_ID=... -e DHAN_ACCESS_TOKEN=... -- uvx --from git+https://github.com/rksingh29/MCP-claude-trading-workflow nse-mcp
+```
+
+Dhan access tokens expire daily, so update the token and restart the client each day.
+
+Optional environment variables:
+- `NSE_TRADING_HOME`: where the journal, plans and reports live. Default `~/.nse-trading`.
+- `NSE_MCP_TIMEOUT`: seconds allowed per script. Default 600.
+- `NSE_SKILLS_DIR`: use a local checkout of the skills instead of the installed copy.
+
+## Tools
+- **One tool per skill script**, such as `position_sizer`, `orb_scanner`, `portfolio`, `exit_manager` and `options_strategy_advisor_strategy`. Each takes `args`, the script's command-line flags, and returns its JSON. Relative paths resolve in `~/.nse-trading`.
+- **Every result** carries:
+  - `generated_at` in IST
+  - `data_delay`: `real-time` while NSE is open, `stalled` outside market hours, `n/a` for offline tools
+  - `market`: open, pre_open, closed, holiday or weekend
+- **Saved reports**: pass `save_report: true` to keep a copy as `~/.nse-trading/reports/YYYY-MM-DD_HHmm_<tool>.json`.
+
+## The daily routine
+These are also available as prompts: `/pre-open`, `/open`, `/in-trade`, `/close` and `/weekly`.
+
+| When (IST) | Tool | What it chains |
+|---|---|---|
+| 08:45-09:10 | `morning_routine(capital)` | Economic calendar (half size on expiry, RBI and CPI days) → circuit breaker (stops on HALT) → trend, FTD, VIX and sectors → exposure coach → CPR and pivots for Nifty and Bank Nifty. Saves one size factor for the day |
+| 09:30-11:30 | `scan_and_plan()` | ORB scan → plan.json for a triggered setup → time machine (skips UNFAVOURABLE) → position sizer with the morning size factor → circuit breaker on the plan. Returns a ticket you place yourself in Dhan |
+| After the fill | `log_trade()` | Journal entry from the plan |
+| In the trade | `check_trade()` | Dhan positions → exit manager with live LTP (HOLD / TRAIL / TIGHTEN / EXIT, 15:15 square-off), plus intraday OI build-up |
+| After 15:30 | `end_of_day()` | Reconcile the journal with Dhan → today's stats → tomorrow's circuit breaker → RS and VCP screens → breakout plans |
+| Weekly / monthly | `weekly_review()`, `monthly_review()` | Weekly digest and sector rotation; journal backtest and stats by setup |
+
+## Develop
+```bash
+uv venv && uv pip install -e ".[test]"
+pytest -q
+uv run nse-mcp --list-tools
+```
+
+Layout:
+- `src/nse_mcp/registry.py`: finds the skill scripts in the installed `claude-trading-skills-nse` package.
+- `src/nse_mcp/runner.py`: runs one script in a subprocess and adds `generated_at`, `data_delay` and report saving.
+- `src/nse_mcp/workflows.py`: the daily routine.
+- `src/nse_mcp/server.py`: the MCP server, its tools and prompts.
+
+The skills dependency is pinned in `pyproject.toml`.
+
+Not investment advice.

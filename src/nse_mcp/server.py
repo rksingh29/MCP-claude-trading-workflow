@@ -1,0 +1,150 @@
+"""nse-mcp: the NSE trading skills as an MCP server (stdio). Read-only: it never places orders.
+
+Run:  uvx --from git+https://github.com/rksingh29/claude-trading-skills-nse nse-mcp
+Env:  DHAN_CLIENT_ID, DHAN_ACCESS_TOKEN (from the MCP client's env block),
+      optional NSE_TRADING_HOME (default ~/.nse-trading), NSE_MCP_TIMEOUT (seconds, default 600).
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from typing import Any
+
+try:  # mcp >= 2 renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import MCPServer as _Server
+except ImportError:  # pragma: no cover - mcp 1.x
+    from mcp.server.fastmcp import FastMCP as _Server
+
+from nse_core import __version__
+
+from .registry import SkillTool, by_skill, discover
+from .runner import market_status, run_script
+from .workflows import Workflows
+
+INSTRUCTIONS = """NSE (India) F&O and equity trading skills on Dhan data. Analysis, sizing and record-keeping only:
+no tool places, modifies or cancels an order; the user trades in Dhan themselves.
+
+Daily routine (IST):
+- 08:45-09:10 morning_routine(capital): calendar, circuit breaker, regime/exposure, CPR and pivots. HALT means no trading.
+- 09:30-11:30 scan_and_plan(): ORB scan -> plan -> time machine (skip unfavourable) -> size -> risk check.
+  The user places the order in Dhan, then log_trade().
+- In the trade: check_trade() every few minutes (HOLD/TRAIL/TIGHTEN/EXIT, square-off 15:15) with OI build-up.
+- After 15:30: end_of_day(). Weekly: weekly_review(). Monthly: monthly_review(), edge_research, fno_tax_helper.
+Every skill is also its own tool taking `args` (its command-line flags). Every result carries generated_at (IST)
+and data_delay (real-time / stalled / n/a); say so when data is stalled."""
+
+
+def _skill_fn(t: SkillTool):
+    def fn(args: list[str] | None = None, save_report: bool = False) -> dict:
+        return run_script(t.script, args or [], json_flag=t.json_flag, uses_market_data=t.uses_market_data,
+                          name=t.name, save=save_report)
+    fn.__name__ = t.name
+    fn.__doc__ = t.description
+    return fn
+
+
+def build_server(tools: list[SkillTool] | None = None) -> Any:
+    tools = tools if tools is not None else discover()
+    srv = _Server("nse-mcp", instructions=INSTRUCTIONS)
+    for t in tools:
+        srv.add_tool(_skill_fn(t), name=t.name, description=t.description)
+    wf = Workflows(by_skill(tools))
+
+    @srv.tool(description="Before the open (08:45-09:10 IST): economic calendar (half size on expiry/RBI/CPI days), "
+                          "drawdown circuit breaker (ALLOW/REDUCE/HALT), market regime and exposure, and CPR/pivots "
+                          "for `symbols`. Returns one size_factor for the day and saves it for scan_and_plan.")
+    def morning_routine(capital: float, symbols: str = "NIFTY,BANKNIFTY", style: str = "intraday",
+                        include_breadth: bool = False, breadth_universe: str = "nifty50",
+                        flows_args: list[str] | None = None, save_report: bool = True) -> dict:
+        return wf.morning_routine(capital, symbols, style, include_breadth, breadth_universe, flows_args, save_report)
+
+    @srv.tool(description="Open to 11:30 IST: ORB scan on `symbols`; for a TRIGGERED setup (or `pick`) save plan.json, "
+                          "run the intraday time machine (skips UNFAVOURABLE / NO TRADE, and COIN FLIP unless "
+                          "allow_coin_flip), size it with the morning size factor and re-check the circuit breaker. "
+                          "Returns a ticket for the user to place in Dhan. Never places an order.")
+    def scan_and_plan(capital: float | None = None, symbols: str = "NIFTY,BANKNIFTY", risk_pct: float = 0.5,
+                      pick: str | None = None, side: str | None = None, orb_args: list[str] | None = None,
+                      allow_coin_flip: bool = False, save_report: bool = True) -> dict:
+        return wf.scan_and_plan(capital, symbols, risk_pct, pick, side, orb_args, allow_coin_flip, save_report)
+
+    @srv.tool(description="After the user has placed the order in Dhan: log it in the trade journal from the latest "
+                          "plan.json, or pass journal `add` flags in args (e.g. --underlying NIFTY --entry 120 --stop 85 "
+                          "--qty 65 --tags sid:<security_id>).")
+    def log_trade(from_plan: bool = True, args: list[str] | None = None) -> dict:
+        return wf.log_trade(from_plan, args)
+
+    @srv.tool(description="In the trade: read open positions from Dhan (read-only), run the exit manager on them with "
+                          "live LTP (HOLD/TRAIL/TIGHTEN/EXIT, square-off 15:15), and show intraday OI build-up for "
+                          "`underlying`. Falls back to the latest plan.json if Dhan shows no open positions.")
+    def check_trade(underlying: str = "NIFTY", use_dhan_positions: bool = True, plan_ltp: float | None = None,
+                    save_report: bool = False) -> dict:
+        return wf.check_trade(underlying, use_dhan_positions, plan_ltp, save_report)
+
+    @srv.tool(description="After the close: reconcile the journal with Dhan (closes trades already flat at the broker), "
+                          "today's stats, tomorrow's circuit-breaker decision, relative strength and VCP on `universe`, "
+                          "and breakout plans for tomorrow.")
+    def end_of_day(capital: float | None = None, universe: str = "nifty50", reconcile: bool = True,
+                   swing: bool = True, breakout_symbols: str | None = None, save_report: bool = True) -> dict:
+        return wf.end_of_day(capital, universe, reconcile, swing, breakout_symbols, save_report)
+
+    @srv.tool(description="Weekly: process review from the journal (nse-weekly-digest) and sector rotation.")
+    def weekly_review(capital: float | None = None, save_report: bool = True) -> dict:
+        return wf.weekly_review(capital, save_report)
+
+    @srv.tool(description="Monthly: re-cost journal trades with Indian charges and slippage (nse-backtest-expert) and "
+                          "journal stats by setup.")
+    def monthly_review(capital: float | None = None, save_report: bool = True) -> dict:
+        return wf.monthly_review(capital, save_report)
+
+    @srv.tool(description="NSE market status now (open / pre_open / closed / holiday / weekend) and the IST time.")
+    def market_clock() -> dict:
+        from nse_core.timeutil import now_ist
+        return {"now_ist": now_ist().isoformat(timespec="seconds"), "market": market_status()}
+
+    # ---- prompts: the routine as slash commands -------------------------------
+    @srv.prompt(name="pre-open", description="Before the open: run the morning routine and summarise the day's stance.")
+    def pre_open(capital: str) -> str:
+        return (f"Run morning_routine with capital {capital}. Lead with ALLOW/REDUCE/HALT and the size factor, then "
+                "today's events, exposure range and bias, then a short CPR/pivot table for each index. If data_delay "
+                "is 'stalled', say the levels are from the last close. If HALT, say plainly: no trading today.")
+
+    @srv.prompt(name="open", description="Open to 11:30: scan for ORB setups and build a sized, risk-checked ticket.")
+    def open_session(symbols: str = "NIFTY,BANKNIFTY") -> str:
+        return (f"Run scan_and_plan for {symbols}. If the result is WAIT, list each symbol's state and when to look "
+                "again. If SKIP, give the time machine's reason. If PASS or REDUCE, show the ticket (contract, side, "
+                "entry, stop, target, lots, rupee risk) and remind me to place it myself in Dhan and then log it.")
+
+    @srv.prompt(name="in-trade", description="In the trade: hold, trail or exit, with OI context.")
+    def in_trade(underlying: str = "NIFTY") -> str:
+        return (f"Run check_trade for {underlying}. One line per position: action, reason, new stop if trailing. "
+                "Then one line on whether OI backs the move. Warn if it is within 15 minutes of the 15:15 square-off.")
+
+    @srv.prompt(name="close", description="After the close: reconcile, review and prepare tomorrow's swing ideas.")
+    def close_session(capital: str = "") -> str:
+        extra = f" with capital {capital}" if capital else ""
+        return (f"Run end_of_day{extra}. Say whether the journal matches Dhan (list anything unlogged with its add "
+                "command), today's net P&L, tomorrow's circuit-breaker decision, and the top swing candidates with "
+                "their breakout plans.")
+
+    @srv.prompt(name="weekly", description="Weekly process review and sector rotation.")
+    def weekly() -> str:
+        return "Run weekly_review. Lead with process issues (no stop, oversizing, overtrading, revenge trades), then P&L, then leading and lagging sectors."
+
+    return srv
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="nse-mcp", description="NSE trading skills as an MCP server (read-only).")
+    ap.add_argument("--transport", default="stdio", choices=["stdio", "sse", "streamable-http"])
+    ap.add_argument("--list-tools", action="store_true", help="print the tool names and exit")
+    ap.add_argument("--version", action="version", version=f"nse-mcp {__version__}")
+    a = ap.parse_args(argv)
+    if a.list_tools:
+        for t in discover():
+            print(f"{t.name:45s} {t.skill}")
+        return
+    build_server().run(transport=a.transport)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nse-mcp"
+version = "0.1.0"
+description = "MCP server and daily workflow for claude-trading-skills-nse (NSE F&O on Dhan data). Read-only, never places orders."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.10",
+    # The skills library, installed from its own repo rather than copied here.
+    "claude-trading-skills-nse @ git+https://github.com/rksingh29/claude-trading-skills-nse@nse-mcp",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+nse-mcp = "nse_mcp.server:main"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nse_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
