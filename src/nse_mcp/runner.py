@@ -68,6 +68,35 @@ def save_report(name: str, payload: dict, now: datetime | None = None) -> Path:
     return out
 
 
+def is_frozen() -> bool:
+    """True inside a PyInstaller build (nse-mcp.exe), where sys.executable is the server itself."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def script_command(script: Path) -> list[str]:
+    """How to start one skill script: python script.py, or nse-mcp.exe --run-script script.py when frozen."""
+    if is_frozen():
+        return [sys.executable, "--run-script", str(script)]
+    return [sys.executable, str(script)]
+
+
+def run_script_inline(script: str, args: list[str]) -> int:
+    """Child side of --run-script: run a skill script as __main__ with its own argv and sys.path."""
+    import runpy
+    path = Path(script).resolve()
+    sys.argv = [str(path), *args]
+    sys.path.insert(0, str(path.parent))
+    try:
+        runpy.run_path(str(path), run_name="__main__")
+    except SystemExit as e:
+        code = e.code
+        if isinstance(code, str):
+            print(code, file=sys.stderr)
+            return 1
+        return int(code or 0)
+    return 0
+
+
 def run_script(script: Path, args: list[str] | None = None, *, json_flag: bool = True,
                uses_market_data: bool = False, name: str | None = None, save: bool = False,
                timeout: int | None = None) -> dict:
@@ -86,7 +115,7 @@ def run_script(script: Path, args: list[str] | None = None, *, json_flag: bool =
                  "data_delay": data_delay(uses_market_data, started), "market": market_status(started),
                  "command": f"{script.parent.parent.name}/scripts/{script.name} " + " ".join(args)}
     try:
-        proc = subprocess.run([sys.executable, str(script), *args], cwd=str(cwd), env=env,
+        proc = subprocess.run([*script_command(script), *args], cwd=str(cwd), env=env,
                               capture_output=True, text=True, timeout=timeout or TIMEOUT)
     except subprocess.TimeoutExpired:
         out.update(ok=False, error=f"timed out after {timeout or TIMEOUT}s")

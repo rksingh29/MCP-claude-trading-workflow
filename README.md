@@ -40,6 +40,46 @@ Optional environment variables:
 - `NSE_MCP_TIMEOUT`: seconds allowed per script. Default 600.
 - `NSE_SKILLS_DIR`: use a local checkout of the skills instead of the installed copy.
 
+## Windows executable (no Python needed)
+Download `nse-mcp-windows-x64.zip` from the [latest release](https://github.com/rksingh29/MCP-claude-trading-workflow/releases/latest) and unzip it, for example to `C:\Tools\nse-mcp`. Then point Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`) at the exe:
+```json
+{
+  "mcpServers": {
+    "nse": {
+      "command": "C:\\Tools\\nse-mcp\\nse-mcp.exe",
+      "env": {
+        "DHAN_CLIENT_ID": "your-client-id",
+        "DHAN_ACCESS_TOKEN": "today's-access-token"
+      }
+    }
+  }
+}
+```
+Keep the whole folder together: the exe runs the skill scripts from its `_internal` folder. Windows SmartScreen may warn on first run because the exe isn't code-signed. Choose More info, then Run anyway.
+
+### Upgrading
+- **Check from Claude:** ask "is there an nse-mcp update?" This uses the `check_for_update` tool.
+- **Install from Claude:** say "upgrade nse-mcp". The `upgrade_server` tool asks for your go-ahead first.
+- **Install from a terminal:**
+  ```bash
+  C:\Tools\nse-mcp\nse-mcp.exe --check-update
+  C:\Tools\nse-mcp\nse-mcp.exe --upgrade
+  ```
+
+The upgrade downloads the latest release, unpacks it next to the current folder, and swaps it in once nse-mcp stops. Close and reopen Claude Desktop to finish. The old version is kept as `nse-mcp.previous`; to roll back, rename it back to `nse-mcp`.
+
+For uvx installs, run `uvx --refresh --from git+https://github.com/rksingh29/MCP-claude-trading-workflow nse-mcp --version` and restart the client.
+
+### Building it
+GitHub Actions (`.github/workflows/windows-exe.yml`) runs on every pull request and every `v*` tag. Each run tests the code, builds the exe with PyInstaller (`packaging/build_exe.py`), and smoke-tests it over a real MCP session. A tag also publishes the zip as a release, which is where upgrades come from.
+
+To release:
+1. Bump `__version__` in `src/nse_mcp/__init__.py`.
+2. Tag the commit, for example `git tag v0.3.0`.
+3. Push the tag.
+
+Local build: `pip install -e . pyinstaller && python packaging/build_exe.py`.
+
 ## Tools
 - **One tool per skill script**, such as `position_sizer`, `orb_scanner`, `portfolio`, `exit_manager` and `options_strategy_advisor_strategy`. Each takes `args`, the script's command-line flags, and returns its JSON. Relative paths resolve in `~/.nse-trading`.
 - **Every result** carries:

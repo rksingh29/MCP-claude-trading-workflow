@@ -15,7 +15,7 @@ try:  # mcp >= 2 renamed FastMCP to MCPServer
 except ImportError:  # pragma: no cover - mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server
 
-from nse_core import __version__
+from . import __version__
 
 from .registry import SkillTool, by_skill, discover
 from .runner import market_status, run_script
@@ -101,6 +101,21 @@ def build_server(tools: list[SkillTool] | None = None) -> Any:
         from nse_core.timeutil import now_ist
         return {"now_ist": now_ist().isoformat(timespec="seconds"), "market": market_status()}
 
+    @srv.tool(description="Check whether a newer nse-mcp release exists on GitHub (current vs latest version and "
+                          "release notes). Changes nothing.")
+    def check_for_update() -> dict:
+        from .upgrade import check
+        return check()
+
+    @srv.tool(description="Download and install the latest nse-mcp release for this computer. Only with the user's "
+                          "explicit go-ahead (pass confirm=true). The standalone .exe swaps in the new version once "
+                          "it stops; the user then restarts Claude Desktop. A uvx install gets the command to run.")
+    def upgrade_server(confirm: bool = False) -> dict:
+        from .upgrade import check, upgrade
+        if not confirm:
+            return {**check(), "result": "not upgraded: call again with confirm=true once the user agrees"}
+        return upgrade()
+
     # ---- prompts: the routine as slash commands -------------------------------
     @srv.prompt(name="pre-open", description="Before the open: run the morning routine and summarise the day's stance.")
     def pre_open(capital: str) -> str:
@@ -134,11 +149,20 @@ def build_server(tools: list[SkillTool] | None = None) -> Any:
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--run-script"]:  # frozen build: this process is one skill script, not the server
+        from .runner import run_script_inline
+        return run_script_inline(argv[1], argv[2:])
     ap = argparse.ArgumentParser(prog="nse-mcp", description="NSE trading skills as an MCP server (read-only).")
     ap.add_argument("--transport", default="stdio", choices=["stdio", "sse", "streamable-http"])
     ap.add_argument("--list-tools", action="store_true", help="print the tool names and exit")
     ap.add_argument("--version", action="version", version=f"nse-mcp {__version__}")
+    ap.add_argument("--check-update", action="store_true", help="compare this version with the latest GitHub release")
+    ap.add_argument("--upgrade", action="store_true", help="download and install the latest release")
     a = ap.parse_args(argv)
+    if a.check_update or a.upgrade:
+        from .upgrade import main_cli
+        return main_cli("upgrade" if a.upgrade else "check")
     if a.list_tools:
         for t in discover():
             print(f"{t.name:45s} {t.skill}")
