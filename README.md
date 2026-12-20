@@ -120,6 +120,13 @@ These are also available as prompts: `/pre-open`, `/open`, `/in-trade`, `/close`
 | After 15:30 | `end_of_day()` | Reconcile the journal with Dhan → today's stats → tomorrow's circuit breaker → RS and VCP screens → breakout plans |
 | Weekly / monthly | `weekly_review()`, `monthly_review()` | Weekly digest and sector rotation; journal backtest and stats by setup |
 
+## Paper trading
+Run the whole routine without real money. Nothing is ever sent to Dhan: only prices are read.
+
+- **Dashboard**: tick **Paper mode**, and also **Autopilot** if you want the day to run by itself. Each PASS or REDUCE ticket from Scan and plan is filled on paper at the live price. A REDUCE ticket is cut to fit the day's risk budget, and a ticket whose price is already past the stop is not taken. Each In the trade check follows open paper trades with live prices and closes them on the stop, target or trailing stop, or at the 15:15 square-off. You can also take the current ticket or close a trade by hand.
+- **MCP**: `scan_and_plan(paper=true)`, and `paper_trade(action)` with `take`, `check`, `close` (with `id`, and `price` if you want) or `status`.
+- **Files**: paper trades live in `~/.nse-trading/paper/`. Open trades are in `positions.json` and closed trades in `journal.json`, which records gross P&L, estimated charges, net P&L and the R multiple. They are kept apart from your real journal, so the circuit breaker and your real stats are not affected.
+
 ## Develop
 ```bash
 uv venv && uv pip install -e ".[test]"

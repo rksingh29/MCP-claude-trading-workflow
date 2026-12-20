@@ -178,3 +178,14 @@ def test_scan_card_says_what_it_trades():
     assert orb_instrument("NIFTY,BANKNIFTY") == "index futures (front month)"
     assert orb_instrument("RELIANCE,SBIN") == "stocks, cash intraday"
     assert orb_instrument("RELIANCE", ["--stock-futures"]) == "stock futures (front month)"
+
+
+def test_paper_mode_setting_and_state():
+    app = D.App()
+    assert app.settings()["paper"] is False
+    assert app.save_settings({"paper": True})["paper"] is True
+    s = app.state()
+    assert s["paper"]["open"] == [] and s["paper"]["today"]["trades"] == 0
+    assert app.paper("take", {})["ok"] is False  # no plan yet
+    with pytest.raises(KeyError):
+        app.paper("buy", {})

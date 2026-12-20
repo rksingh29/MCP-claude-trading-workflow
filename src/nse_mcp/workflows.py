@@ -20,6 +20,7 @@ from nse_core import plan as PL
 from nse_core.plan import home
 from nse_core.timeutil import now_ist
 
+from . import paper as PT
 from .registry import SkillTool
 from .runner import data_delay, market_status, run_script, save_report
 
@@ -161,7 +162,7 @@ class Workflows:
     # ---- 5-7: open to 11:30 --------------------------------------------------
     def scan_and_plan(self, capital: float | None = None, symbols: str = "NIFTY,BANKNIFTY", risk_pct: float = 0.5,
                       pick: str | None = None, side: str | None = None, orb_args: list[str] | None = None,
-                      allow_coin_flip: bool = False, save: bool = True) -> dict:
+                      allow_coin_flip: bool = False, save: bool = True, paper: bool = False) -> dict:
         sess = self.session()
         capital = capital or sess.get("capital")
         if not capital:
@@ -205,6 +206,13 @@ class Workflows:
         pc = (cb.get("result") or {}).get("plan_check") or {}
         summary.update(result=pc.get("result", "CHECK"), risk_check=pc.get("why"), ticket=self.ticket(),
                        next="Place the order yourself in Dhan, then call log_trade.")
+        if paper and summary["result"] in ("PASS", "REDUCE"):
+            pt = self.paper_take(save=False)
+            steps["paper_take"] = pt
+            summary["paper_trade"] = pt["summary"]
+            summary["next"] = ("Paper trade taken: no order sent. The in-trade check follows it and closes it on the "
+                               "exit rules or at 15:15." if pt["summary"].get("ok") else
+                               f"Paper trade not taken: {pt['summary'].get('error')}")
         return self._envelope("scan_and_plan", True, steps, summary, save)
 
     @staticmethod
@@ -246,6 +254,13 @@ class Workflows:
             summary["day_pnl"] = (pf.get("result") or {}).get("day_pnl")
             if (pf.get("result") or {}).get("warnings"):
                 summary["warnings"] = pf["result"]["warnings"]
+        paper_res = self.paper_check(save=False) if PT.open_positions() else None
+        if paper_res is not None:
+            steps["paper"] = paper_res
+            summary["paper"] = paper_res["summary"]
+            if used is None:
+                used = "paper"
+                steps["exit"] = {"ok": True, "result": paper_res["summary"].get("checked", [])}
         if used is None:
             args = ["--plan", "--update"] + (["--ltp", plan_ltp] if plan_ltp is not None else ["--live"])
             steps["exit"] = self.run("nse-exit-manager", args)
@@ -257,6 +272,79 @@ class Workflows:
                        oi_read=(steps["oi"].get("result") or {}).get("read") or (steps["oi"].get("result") or {}).get("recent"),
                        square_off="15:15 IST")
         return self._envelope("check_trade", True, steps, summary, save)
+
+    # ---- paper trading: simulated fills, no orders -----------------------------------
+    def _exit_check(self, pos_file: Path, update: bool) -> dict:
+        return self.run("nse-exit-manager", ["--positions", str(pos_file), "--live"] + (["--update"] if update else []))
+
+    def paper_take(self, ltp: float | None = None, save: bool = True) -> dict:
+        """Take the latest plan as a paper trade, filled at the live price (or the plan's entry if there is none)."""
+        steps: dict[str, Any] = {}
+        try:
+            p = PL.load()
+        except (FileNotFoundError, ValueError) as e:
+            return self._envelope("paper_take", True, steps, {"ok": False, "error": str(e)}, save)
+        if ltp is None:
+            qty, _ = PT.plan_quantity(p)
+            probe = PT.position_from_plan(p, qty or 1, now_ist())
+            tmp = PT.paper_dir() / "probe.json"
+            tmp.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps([probe]))
+            q = self._exit_check(tmp, update=False)
+            steps["live_price"] = q
+            got = q.get("result") if q.get("ok") else None
+            if isinstance(got, list) and got:
+                ltp = got[0].get("ltp")
+            tmp.unlink(missing_ok=True)
+        res = PT.take(p, ltp)
+        summary = ({"ok": True, **{k: res["position"].get(k) for k in ("id", "contract", "side", "qty", "entry", "stop",
+                                                                         "target", "fill", "qty_note")}}
+                   if res.get("ok") else res)
+        return self._envelope("paper_take", True, steps, summary, save)
+
+    def paper_check(self, save: bool = False) -> dict:
+        """Follow open paper trades with live prices; close the ones the exit manager says EXIT (stop, target,
+        trail, 15:15 square-off)."""
+        steps: dict[str, Any] = {}
+        if not PT.open_positions():
+            return self._envelope("paper_check", False, steps, {"open": 0, "checked": [], "closed": []}, save)
+        ex = self._exit_check(PT.positions_file(), update=True)
+        steps["exit"] = ex
+        results = ex.get("result") if ex.get("ok") and isinstance(ex.get("result"), list) else []
+        done = PT.apply_checks(results)
+        checked = [{**{k: r.get(k) for k in ("id", "contract", "ltp", "action", "reason", "new_stop", "pnl_rs")},
+                    "paper": True} for r in results]
+        summary = {"open": len(done["open"]), "checked": checked,
+                   "closed": [{k: c.get(k) for k in ("contract", "exit", "exit_reason", "net_pnl", "r_multiple")}
+                              for c in done["closed"]]}
+        if not ex.get("ok"):
+            summary["error"] = ex.get("error")
+        return self._envelope("paper_check", True, steps, summary, save)
+
+    def paper_close(self, pid: str, price: float | None = None, save: bool = True) -> dict:
+        """Close a paper trade by hand at `price`, or at the live price."""
+        steps: dict[str, Any] = {}
+        if price is None:
+            pos = next((r for r in PT.open_positions() if r.get("id") == pid), None)
+            if pos:
+                tmp = PT.paper_dir() / "probe.json"
+                tmp.write_text(json.dumps([pos]))
+                q = self._exit_check(tmp, update=False)
+                steps["live_price"] = q
+                got = q.get("result") if q.get("ok") else None
+                price = got[0].get("ltp") if isinstance(got, list) and got else None
+                tmp.unlink(missing_ok=True)
+                if price is None:
+                    price = pos.get("last_ltp")
+        if price is None:
+            res = {"ok": False, "error": "no live price: give the exit price"}
+        else:
+            res = PT.close(pid, price, "closed by hand")
+        return self._envelope("paper_close", True, steps, res, save)
+
+    @staticmethod
+    def paper_status() -> dict:
+        return PT.status()
 
     # ---- 10: after the close ---------------------------------------------------------
     def end_of_day(self, capital: float | None = None, universe: str = "nifty50", reconcile: bool = True,
@@ -282,6 +370,7 @@ class Workflows:
         summary = {"journal_in_sync": rec.get("in_sync"), "unlogged": rec.get("unlogged"),
                    "closed_in_journal": rec.get("closed_in_journal"),
                    "tomorrow_decision": ((steps.get("circuit_breaker") or {}).get("result") or {}).get("decision"),
+                   "paper_today": PT.stats(now_ist().date().isoformat()) if PT.closed_trades() or PT.open_positions() else None,
                    "vcp_candidates": [x.get("symbol") for x in (((steps.get("vcp") or {}).get("result") or {}).get("vcp") or [])]}
         return self._envelope("end_of_day", True, steps, summary, save)
 

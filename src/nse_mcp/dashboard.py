@@ -28,6 +28,7 @@ from nse_core.timeutil import IST, now_ist
 
 from . import __version__
 from . import dhan_auth
+from . import paper as PT
 from .registry import by_skill, discover
 from .runner import market_status, run_script, save_report
 from .workflows import Workflows
@@ -120,9 +121,14 @@ def _brief(tool: str, rep: dict) -> dict:
                                       "max_new_risk_today_rs", "note") if s.get(k) not in (None, [], "")}
     if tool == "scan_and_plan":
         return {k: s.get(k) for k in ("instrument", "result", "why", "symbol", "verdict", "risk_check", "ticket",
-                                      "states") if s.get(k) not in (None, {}, "")}
+                                      "paper_trade", "states") if s.get(k) not in (None, {}, "")}
     if tool == "check_trade":
-        return {k: s.get(k) for k in ("actions", "day_pnl", "oi_read", "warnings") if s.get(k) not in (None, [])}
+        b = {k: s.get(k) for k in ("actions", "day_pnl", "oi_read", "warnings") if s.get(k) not in (None, [])}
+        if s.get("paper") and s.get("source") != "paper":
+            b["paper"] = s["paper"].get("checked")
+        if s.get("paper", {}).get("closed"):
+            b["paper_closed"] = s["paper"]["closed"]
+        return b
     if tool == "end_of_day":
         return {k: v for k, v in s.items() if v not in (None, [], "")}
     if tool == "log_trade":
@@ -230,6 +236,7 @@ class App:
         self.errors: dict[str, str] = {}
         self.lock = threading.Lock()
         self.autopilot_info: dict = {"on": False, "last": None, "next": None}
+        self.paper_busy = False
 
     # ---- settings ----------------------------------------------------------
     def settings_path(self) -> Path:
@@ -238,7 +245,7 @@ class App:
     def settings(self) -> dict:
         p = self.settings_path()
         s = {"capital": None, "symbols": "NIFTY,BANKNIFTY", "risk_pct": 0.5, "underlying": "NIFTY",
-             "universe": "nifty50", "autopilot": False, "check_minutes": 5}
+             "universe": "nifty50", "autopilot": False, "check_minutes": 5, "paper": False}
         if p.exists():
             try:
                 s.update(json.loads(p.read_text()))
@@ -254,8 +261,9 @@ class App:
         for k in ("symbols", "underlying", "universe"):
             if new.get(k):
                 s[k] = str(new[k]).upper() if k != "universe" else str(new[k])
-        if "autopilot" in new:
-            s["autopilot"] = bool(new["autopilot"])
+        for k in ("autopilot", "paper"):
+            if k in new:
+                s[k] = bool(new[k])
         if new.get("check_minutes") not in (None, ""):
             s["check_minutes"] = max(2, min(60, int(float(new["check_minutes"]))))
         p = self.settings_path()
@@ -291,6 +299,7 @@ class App:
                 "credentials": credential_status(), "settings": self.settings(),
                 "session": self.wf.session(), "ticket": self.wf.ticket() if (home() / "plan.json").exists() else None,
                 "steps": steps, "open_trades": open_trades, "autopilot": self.autopilot_info,
+                "paper": PT.status(now), "paper_busy": self.paper_busy,
                 "today": {"closed": len(closed_today),
                           "net_pnl_rs": round(sum(float(r["net_pnl"]) for r in closed_today), 2)}}
 
@@ -315,7 +324,8 @@ class App:
                     raise ValueError("set your trading capital first")
                 self.wf.morning_routine(cap, symbols=s["symbols"], save=True)
             elif sid == "open":
-                self.wf.scan_and_plan(cap, symbols=s["symbols"], risk_pct=float(s["risk_pct"]), save=True)
+                self.wf.scan_and_plan(cap, symbols=s["symbols"], risk_pct=float(s["risk_pct"]), save=True,
+                                      paper=bool(s.get("paper")))
             elif sid == "log":
                 res = self.wf.log_trade(True)
                 save_report("log_trade", res)
@@ -361,7 +371,7 @@ class App:
             due.append("pre-open")
         if _t("09:30") <= t <= _t("11:30"):
             when, rep = last("scan_and_plan")
-            got_ticket = rep and (rep.get("summary") or {}).get("result") in ("PASS", "REDUCE", "SKIP", "NO TRADE")
+            got_ticket = rep and (rep.get("summary") or {}).get("result") in ("PASS", "REDUCE", "SKIP", "NO TRADE", "BLOCK")
             if not got_ticket and (when is None or now - when >= every):
                 due.append("open")
         if _t("09:30") <= t <= _t("15:20"):
@@ -390,6 +400,25 @@ class App:
                 self.autopilot_tick()
             except Exception:
                 traceback.print_exc()
+
+    # ---- paper trading (simulated; never an order) ----------------------------
+    def paper(self, action: str, body: dict) -> dict:
+        with self.lock:
+            if self.paper_busy:
+                return {"ok": False, "error": "a paper action is already running"}
+            self.paper_busy = True
+        try:
+            if action == "take":
+                return self.wf.paper_take(save=True)["summary"]
+            if action == "close":
+                price = body.get("price")
+                return self.wf.paper_close(str(body.get("id") or ""), float(price) if price not in (None, "") else None,
+                                           save=True)["summary"]
+            if action == "check":
+                return self.wf.paper_check(save=True)["summary"]
+            raise KeyError(action)
+        finally:
+            self.paper_busy = False
 
     def report(self, name: str) -> dict:
         p = (reports_dir() / Path(name).name)
@@ -458,6 +487,8 @@ def make_handler(app: App):
                     return self._json(forget_auto_login())
                 if u.path == "/api/credentials/test":
                     return self._json(test_connection())
+                if u.path.startswith("/api/paper/"):
+                    return self._json(app.paper(u.path.rsplit("/", 1)[-1], body))
                 if u.path.startswith("/api/run/"):
                     return self._json(app.start(u.path.rsplit("/", 1)[-1], body))
             except KeyError:
@@ -534,6 +565,7 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
 .note{font-size:13px;color:var(--muted)}
 .modes{margin:8px 0 2px}.radio{display:flex;gap:6px;align-items:center;color:var(--ink);font-size:14px;margin:2px 0}
 .radio input{width:auto}
+.ptrade{font-size:14px;border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:8px 0}
 </style>
 </head>
 <body>
@@ -555,6 +587,17 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
       from 09:30 to 15:20, After the close once from 15:45. You still place and exit every order yourself in Dhan;
       the page beeps and the tab title changes when the exit manager says EXIT, TRAIL, TIGHTEN or SET STOP.</p>
       <div class="note" id="apstate"></div>
+    </div>
+    <div class="box" id="paperbox">
+      <h3>Paper trading</h3>
+      <label class="radio"><input type="checkbox" id="pm"> Paper mode: take each approved ticket as a paper trade</label>
+      <p class="note">No order is ever sent. When Scan and plan gives a PASS or REDUCE ticket, it is filled on paper at the
+      live Dhan price. Each In the trade check follows it with live prices and closes it on the stop, target, trailing stop
+      or the 15:15 square-off. Paper trades have their own journal and P&amp;L (charges estimated), apart from your real journal.
+      Turn on Autopilot too and the whole day runs by itself.</p>
+      <div id="paperopen"></div>
+      <div id="paperstats" class="note"></div>
+      <div id="papermsg" class="note"></div>
     </div>
     <div class="box" id="credbox">
       <h3>Dhan connection</h3>
@@ -590,7 +633,8 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
       <p><button id="save">Save</button> <span class="note" id="saved"></span></p>
     </div>
     <div class="box"><h3>Today</h3><div id="today"></div></div>
-    <div class="box"><h3>Ticket (latest plan)</h3><div id="ticket" class="note">No plan yet.</div></div>
+    <div class="box"><h3>Ticket (latest plan)</h3><div id="ticket" class="note">No plan yet.</div>
+      <p id="takewrap" hidden><button class="ghost" id="papertake">Take as paper trade</button></p></div>
     <div class="box"><h3>Open trades (journal)</h3><div id="open"></div></div>
     <p class="note">Read-only. Nothing here places, changes or cancels an order: you trade in Dhan yourself.
     The same steps run from Claude Desktop ("run my morning routine", "check my trade"). <span id="ver"></span></p>
@@ -638,9 +682,10 @@ async function refresh(){
   if(!$("cid").value&&c.client_id)$("cid").value=c.client_id;
   $("ver").textContent="nse-mcp "+s.version;
   if(!filled){for(const k of["capital","symbols","risk_pct","underlying","universe"])$(k).value=s.settings[k]??"";
-    $("ap").checked=!!s.settings.autopilot;$("apmin").value=s.settings.check_minutes??5;filled=true}
+    $("ap").checked=!!s.settings.autopilot;$("pm").checked=!!s.settings.paper;$("apmin").value=s.settings.check_minutes??5;filled=true}
   $("apstate").textContent=s.settings.autopilot?("On."+(s.autopilot.last?" Last started "+(s.autopilot.started||[]).join(", ")+" at "+new Date(s.autopilot.last).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit"})+".":"")+(s.market==="weekend"||s.market==="holiday"?" Market closed today, so nothing runs.":"")):"Off: run each step with its button.";
   alertOnActions(s);
+  paperView(s);
   $("steps").innerHTML=s.steps.map(st=>{
     const when=st.window?st.window[0]+"–"+st.window[1]+" IST":st.cadence==="daily"?"":st.cadence;
     const last=st.last_run?"Last run "+new Date(st.last_run).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit"})+(st.data_delay&&st.data_delay!=="n/a"?" · data "+st.data_delay:""):"";
@@ -657,6 +702,7 @@ async function refresh(){
   $("today").innerHTML=`<div>Closed trades: <b>${s.today.closed}</b> · Net P&L: <b>Rs ${Number(s.today.net_pnl_rs).toLocaleString("en-IN")}</b></div>`+
     (s.session.morning?`<div class="note">Morning: ${esc(s.session.morning.decision)} · size x${esc(s.session.morning.size_factor)}</div>`:"");
   $("ticket").innerHTML=s.ticket&&!s.ticket.error?brief(s.ticket):"No plan yet.";
+  $("takewrap").hidden=!(s.ticket&&!s.ticket.error)||s.paper.open.some(p=>p.id==="paper-"+s.ticket.plan_id);
   $("open").innerHTML=s.open_trades.length?"<table><tr><th>Contract</th><th>Side</th><th>Qty</th><th>Entry</th><th>Stop</th></tr>"+
     s.open_trades.map(t=>`<tr><td>${esc(t.contract)}</td><td>${esc(t.side)}</td><td>${esc(t.qty)}</td><td>${esc(t.entry)}</td><td>${esc(t.stop)}</td></tr>`).join("")+"</table>":"<span class='note'>None.</span>";
 }
@@ -677,6 +723,23 @@ function alertOnActions(s){
 }
 async function saveAp(){await api("/api/settings",{autopilot:$("ap").checked,check_minutes:$("apmin").value});refresh()}
 $("ap").onchange=saveAp;$("apmin").onchange=saveAp;
+$("pm").onchange=async()=>{await api("/api/settings",{paper:$("pm").checked});refresh()};
+const rs=v=>"Rs "+Number(v||0).toLocaleString("en-IN",{maximumFractionDigits:2});
+function paperView(s){
+  const p=s.paper;
+  $("paperopen").innerHTML=p.open.length?p.open.map(t=>`<div class="ptrade"><div class="row"><b style="flex:1">${esc(t.side)} ${esc(t.qty)} ${esc(t.contract)}</b>
+    <button class="ghost" data-pclose="${esc(t.id)}">Close</button></div>
+    <div>Entry ${esc(t.entry)} · stop ${esc(t.stop)}${t.target!=null?" · target "+esc(t.target):""}</div>
+    <div>LTP ${esc(t.last_ltp??"–")} · P&L <b>${t.last_pnl_rs==null?"–":esc(rs(t.last_pnl_rs))}</b>${t.last_action?" · <span title='"+esc(t.last_reason)+"'>"+esc(t.last_action)+"</span>":""}</div></div>`).join(""):"<span class='note'>No open paper trades.</span>";
+  const d=p.today,a=p.all_time;
+  $("paperstats").innerHTML=`Today: ${d.trades} closed, net <b>${esc(rs(d.net_pnl))}</b>`+(p.open.length?`, open ${esc(rs(p.open_pnl_rs))}`:"")+
+    `<br>All paper trades: ${a.trades}`+(a.trades?`, win rate ${a.win_rate_pct}%, avg ${a.avg_r}R, net <b>${esc(rs(a.net_pnl))}</b>`:"")+
+    (p.closed_today.length?"<br>"+p.closed_today.map(c=>`${esc(c.contract)} ${esc(c.side)} ${esc(c.entry)} → ${esc(c.exit)}: ${esc(rs(c.net_pnl))} (${esc(c.exit_reason)})`).join("<br>"):"");
+}
+async function paperAct(action,body){$("papermsg").textContent="Working…";const r=await api("/api/paper/"+action,body);
+  $("papermsg").style.color=r.ok===false||r.error?"var(--fail)":"";$("papermsg").textContent=r.error||(action==="take"?`Paper trade taken: ${r.side} ${r.qty} ${r.contract} at ${r.entry} (${r.fill}).`:action==="close"&&r.closed?`Closed at ${r.closed.exit}: ${rs(r.closed.net_pnl)} net.`:"Done.");refresh()}
+$("papertake").onclick=()=>paperAct("take",{});
+document.addEventListener("click",e=>{const b=e.target.closest("[data-pclose]");if(b&&confirm("Close this paper trade at the live price?"))paperAct("close",{id:b.dataset.pclose})});
 let modeSet=false;
 function mode(){return document.querySelector("input[name=mode]:checked")?.value||"token"}
 function setMode(m){document.querySelector(`input[name=mode][value=${m}]`).checked=true;$("m-token").hidden=m!=="token";$("m-totp").hidden=m!=="totp"}

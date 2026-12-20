@@ -61,11 +61,12 @@ def build_server(tools: list[SkillTool] | None = None) -> Any:
     @srv.tool(description="Open to 11:30 IST: ORB scan on `symbols`; for a TRIGGERED setup (or `pick`) save plan.json, "
                           "run the intraday time machine (skips UNFAVOURABLE / NO TRADE, and COIN FLIP unless "
                           "allow_coin_flip), size it with the morning size factor and re-check the circuit breaker. "
-                          "Returns a ticket for the user to place in Dhan. Never places an order.")
+                          "Returns a ticket for the user to place in Dhan. Never places an order. With paper=true a PASS/REDUCE "
+                          "ticket is also taken as a simulated paper trade.")
     def scan_and_plan(capital: float | None = None, symbols: str = "NIFTY,BANKNIFTY", risk_pct: float = 0.5,
                       pick: str | None = None, side: str | None = None, orb_args: list[str] | None = None,
-                      allow_coin_flip: bool = False, save_report: bool = True) -> dict:
-        return wf.scan_and_plan(capital, symbols, risk_pct, pick, side, orb_args, allow_coin_flip, save_report)
+                      allow_coin_flip: bool = False, save_report: bool = True, paper: bool = False) -> dict:
+        return wf.scan_and_plan(capital, symbols, risk_pct, pick, side, orb_args, allow_coin_flip, save_report, paper)
 
     @srv.tool(description="After the user has placed the order in Dhan: log it in the trade journal from the latest "
                           "plan.json, or pass journal `add` flags in args (e.g. --underlying NIFTY --entry 120 --stop 85 "
@@ -79,6 +80,23 @@ def build_server(tools: list[SkillTool] | None = None) -> Any:
     def check_trade(underlying: str = "NIFTY", use_dhan_positions: bool = True, plan_ltp: float | None = None,
                     save_report: bool = False) -> dict:
         return wf.check_trade(underlying, use_dhan_positions, plan_ltp, save_report)
+
+    @srv.tool(description="Paper trading (simulated, never sends an order). action: 'take' the latest plan as a paper "
+                          "trade filled at the live price; 'check' open paper trades with live prices and close those "
+                          "the exit manager says EXIT (stop, target, trail, 15:15 square-off); 'close' paper trade `id` "
+                          "at `price` or the live price; 'status' for open paper trades and paper P&L.")
+    def paper_trade(action: str = "status", id: str | None = None, price: float | None = None) -> dict:
+        if action == "take":
+            return wf.paper_take(price)
+        if action == "check":
+            return wf.paper_check(save=True)
+        if action == "close":
+            if not id:
+                return {"ok": False, "error": "give the paper trade id (see action=status)"}
+            return wf.paper_close(id, price)
+        if action == "status":
+            return wf.paper_status()
+        return {"ok": False, "error": "action must be take, check, close or status"}
 
     @srv.tool(description="After the close: reconcile the journal with Dhan (closes trades already flat at the broker), "
                           "today's stats, tomorrow's circuit-breaker decision, relative strength and VCP on `universe`, "
