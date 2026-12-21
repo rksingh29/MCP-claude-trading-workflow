@@ -66,7 +66,7 @@ def position_from_plan(p: dict, qty: int, now: datetime) -> dict:
            "contract": p.get("contract") or p["symbol"], "instrument": inst, "side": p["side"], "qty": int(qty),
            "entry": float(p["entry"]), "stop": float((p.get("exit") or {}).get("stop", p["stop"])),
            "target": p.get("target"), "security_id": p.get("security_id"),
-           "segment": "NSE_EQ" if inst.startswith("equity") else "NSE_FNO",
+           "segment": p.get("segment") or ("NSE_EQ" if inst.startswith("equity") else "NSE_FNO"),
            "intraday": inst != "equity", "entry_time": now.isoformat(timespec="seconds"),
            "plan_entry": float(p["entry"]), "setup": p.get("setup") or p.get("created_by")}
     for k in ("trail_pct", "trail_after_pct", "max_hold_minutes"):

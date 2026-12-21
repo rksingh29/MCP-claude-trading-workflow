@@ -784,7 +784,7 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
     <div class="box">
       <h3>Settings</h3>
       <label for="capital">Trading capital (Rs)</label><input id="capital" inputmode="decimal">
-      <label for="symbols">Index symbols</label><input id="symbols">
+      <label for="symbols">Index symbols (NIFTY, BANKNIFTY, SENSEX, FINNIFTY, MIDCPNIFTY)</label><input id="symbols">
       <label for="risk_pct">Risk per trade (%)</label><input id="risk_pct" inputmode="decimal">
       <label for="trade_as">Trade the signal as</label>
       <select id="trade_as"><option value="futures">Futures (index) / cash (stocks)</option>
