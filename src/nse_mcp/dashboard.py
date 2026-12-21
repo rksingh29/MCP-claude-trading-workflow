@@ -356,6 +356,13 @@ class App:
             line = f"{title}: {sm.get('result')}" + (f" {sm.get('symbol')}" if sm.get("symbol") else "") + \
                    (f" ({sm.get('why')})" if sm.get("why") else "")
             self.log("done", line, now=now)
+            tk = sm.get("ticket") or {}
+            if tk and not tk.get("error"):
+                self.log("ticket", f"Ticket: {tk.get('side')} {tk.get('quantity') or ''} {tk.get('contract')} entry "
+                                   f"{tk.get('entry')} stop {tk.get('stop')}" + (f" target {tk['target']}" if tk.get("target") else "")
+                                   + (f", risk Rs {tk['risk_rs']}" if tk.get("risk_rs") is not None else "")
+                                   + (f" ({sm['risk_check']})" if sm.get("risk_check") else ""), now=now,
+                         alert=sm.get("result") in ("PASS", "REDUCE") and market_status(now) == "open")
             pt = sm.get("paper_trade")
             if pt:
                 self.log("paper", (f"Paper trade taken: {pt.get('side')} {pt.get('qty')} {pt.get('contract')} at "
@@ -677,7 +684,7 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
 .radio input{width:auto}
 .act{max-height:340px;overflow:auto;font-size:13px;margin-top:6px}.act div{padding:2px 0;border-bottom:1px solid var(--line)}
 .act time{color:var(--muted);margin-right:8px;font-variant-numeric:tabular-nums}.act .k{display:inline-block;width:52px;font-weight:600;font-size:11px;color:var(--muted)}
-.act .alert .k,.act .error .k{color:var(--fail)}.act .paper .k{color:var(--accent)}.act .done .k{color:var(--done)}
+.act .alert .k,.act .error .k{color:var(--fail)}.act .paper .k,.act .ticket .k{color:var(--accent)}.act .done .k{color:var(--done)}
 .ptrade{font-size:14px;border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:8px 0}
 </style>
 </head>
