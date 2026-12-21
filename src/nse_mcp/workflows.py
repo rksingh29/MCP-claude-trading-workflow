@@ -172,7 +172,8 @@ class Workflows:
                       pick: str | None = None, side: str | None = None, orb_args: list[str] | None = None,
                       allow_coin_flip: bool = False, save: bool = True, paper: bool = False,
                       trade_as: str = "futures", option_strike: str | None = None, spread_wing: int = 2,
-                      margin_per_lot: float | None = None) -> dict:
+                      margin_per_lot: float | None = None, order_flow: str = "gate") -> dict:
+        """order_flow: gate (AGAINST skips the trade), warn (show it only) or off."""
         if trade_as not in TRADE_AS:
             raise ValueError(f"trade_as must be one of {', '.join(TRADE_AS)}")
         sess = self.session()
@@ -207,6 +208,18 @@ class Workflows:
         if verdict in ("UNFAVOURABLE", "NO TRADE") or (verdict == "COIN FLIP" and not allow_coin_flip):
             summary.update(result="SKIP", why=f"time machine: {verdict}")
             return self._envelope("scan_and_plan", True, steps, summary, save)
+        if order_flow != "off":
+            of = self.run("nse-order-flow", ["--from-plan", "--write"])
+            steps["order_flow"] = of
+            ofr = of.get("result") or {}
+            if of.get("ok"):
+                summary["order_flow"] = {"verdict": ofr.get("verdict"), "why": ofr.get("why")}
+                if ofr.get("verdict") == "AGAINST" and order_flow == "gate":
+                    summary.update(result="SKIP", why="order flow runs against the signal: " + "; ".join(ofr.get("why") or []))
+                    return self._envelope("scan_and_plan", True, steps, summary, save)
+            else:
+                of["expected"] = True  # no depth/bars (e.g. offline data): note it, don't block the trade
+                summary["order_flow"] = {"verdict": "UNAVAILABLE", "why": [str(of.get("error"))[:200]]}
         if TRADE_AS[trade_as]:
             if target.upper() not in INDEX_SYMBOLS:
                 summary.update(result="ERROR", why=f"option trades are for index symbols only; {target} is a stock")
@@ -263,6 +276,8 @@ class Workflows:
             t["option"] = {k: v for k, v in p["option"].items() if k in ("strike", "option_type", "expiry", "wing_strike")}
         if p.get("legs"):
             t["legs"] = ", ".join(f"{l['action']} {int(l['strike'])} {l['option_type']} @ {l.get('price')}" for l in p["legs"])
+        if isinstance(p.get("order_flow"), dict):
+            t["order_flow"] = p["order_flow"].get("verdict")
         if p["instrument"] == "option":
             t["holding"] = "may be held overnight (hedged)" if p.get("intraday") is False else "intraday: square off by 15:15"
         return {k: v for k, v in t.items() if v is not None}

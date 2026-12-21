@@ -122,7 +122,7 @@ def _brief(tool: str, rep: dict) -> dict:
         return {k: s.get(k) for k in ("decision", "size_factor", "exposure_pct", "bias", "events_today",
                                       "max_new_risk_today_rs", "note") if s.get(k) not in (None, [], "")}
     if tool == "scan_and_plan":
-        return {k: s.get(k) for k in ("instrument", "result", "why", "symbol", "verdict", "option", "risk_check",
+        return {k: s.get(k) for k in ("instrument", "result", "why", "symbol", "verdict", "order_flow", "option", "risk_check",
                                       "ticket", "paper_trade", "states") if s.get(k) not in (None, {}, "")}
     if tool == "check_trade":
         b = {k: s.get(k) for k in ("actions", "day_pnl", "oi_read", "oi_note", "warnings") if s.get(k) not in (None, [])}
@@ -256,7 +256,7 @@ class App:
         s = {"capital": None, "symbols": "NIFTY,BANKNIFTY", "risk_pct": 0.5, "underlying": "NIFTY",
              "universe": "nifty50", "autopilot": False, "check_minutes": 5, "paper": False,
              "sound": True, "trade_as": "futures", "option_strike": "", "spread_wing": 2, "margin_per_lot": None,
-             "option_check_minutes": 1}
+             "option_check_minutes": 1, "order_flow": "gate"}
         if p.exists():
             try:
                 s.update(json.loads(p.read_text()))
@@ -275,6 +275,8 @@ class App:
         for k in ("autopilot", "paper", "sound"):
             if k in new:
                 s[k] = bool(new[k])
+        if new.get("order_flow") in ("gate", "warn", "off"):
+            s["order_flow"] = new["order_flow"]
         if new.get("trade_as") in TRADE_AS:
             s["trade_as"] = new["trade_as"]
         if "option_strike" in new and new["option_strike"] in ("", "atm", "itm1", "itm2", "otm1"):
@@ -372,7 +374,10 @@ class App:
                 self.log("ticket", f"Ticket: {tk.get('side')} {tk.get('quantity') or ''} {tk.get('contract')} entry "
                                    f"{tk.get('entry')} stop {tk.get('stop')}" + (f" target {tk['target']}" if tk.get("target") else "")
                                    + (f", risk Rs {tk['risk_rs']}" if tk.get("risk_rs") is not None else "")
-                                   + (f" ({sm['risk_check']})" if sm.get("risk_check") else ""), now=now,
+                                   + (f" ({sm['risk_check']})" if sm.get("risk_check") else "")
+                                   + (f" | order flow {(sm.get('order_flow') or {}).get('verdict')}: "
+                                      + "; ".join(((sm.get('order_flow') or {}).get('why') or [])[:3])
+                                      if sm.get("order_flow") else ""), now=now,
                          alert=sm.get("result") in ("PASS", "REDUCE") and market_status(now) == "open")
             pt = sm.get("paper_trade")
             if pt:
@@ -421,7 +426,8 @@ class App:
                                             paper=bool(s.get("paper")), trade_as=s.get("trade_as") or "futures",
                                             option_strike=s.get("option_strike") or None,
                                             spread_wing=int(s.get("spread_wing") or 2),
-                                            margin_per_lot=s.get("margin_per_lot"))
+                                            margin_per_lot=s.get("margin_per_lot"),
+                                            order_flow=s.get("order_flow") or "gate")
             elif sid == "log":
                 if not (home() / "plan.json").exists():
                     save_report("log_trade", {"generated_at": now_ist().isoformat(timespec="seconds"), "summary": {
@@ -786,6 +792,9 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
       <label for="capital">Trading capital (Rs)</label><input id="capital" inputmode="decimal">
       <label for="symbols">Index symbols (NIFTY, BANKNIFTY, SENSEX, FINNIFTY, MIDCPNIFTY)</label><input id="symbols">
       <label for="risk_pct">Risk per trade (%)</label><input id="risk_pct" inputmode="decimal">
+      <label for="order_flow">Order-flow check before a ticket</label>
+      <select id="order_flow"><option value="gate">On: skip the trade when the flow is against it</option>
+        <option value="warn">Show only: never skip</option><option value="off">Off</option></select>
       <label for="trade_as">Trade the signal as</label>
       <select id="trade_as"><option value="futures">Futures (index) / cash (stocks)</option>
         <option value="option_buy">Option buy (CE on long, PE on short)</option>
@@ -852,7 +861,7 @@ async function refresh(){
   if(!modeSet){setMode(c.mode);modeSet=true}
   if(!$("cid").value&&c.client_id)$("cid").value=c.client_id;
   $("ver").textContent="nse-mcp "+s.version;
-  if(!filled){for(const k of["capital","symbols","risk_pct","underlying","universe","trade_as","option_strike","spread_wing","margin_per_lot","option_check_minutes"])$(k).value=s.settings[k]??"";
+  if(!filled){for(const k of["capital","symbols","risk_pct","underlying","universe","order_flow","trade_as","option_strike","spread_wing","margin_per_lot","option_check_minutes"])$(k).value=s.settings[k]??"";
     $("ap").checked=!!s.settings.autopilot;$("snd").checked=s.settings.sound!==false;optVis();$("pm").checked=!!s.settings.paper;$("apmin").value=s.settings.check_minutes??5;filled=true}
   $("apstate").textContent=s.settings.autopilot?("On."+(s.autopilot.last?" Last started "+(s.autopilot.started||[]).join(", ")+" at "+new Date(s.autopilot.last).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit"})+".":"")+(s.market==="weekend"||s.market==="holiday"?" Market closed today, so nothing runs.":"")):"Off: run each step with its button.";
   alertOnActions(s);
@@ -886,7 +895,7 @@ document.addEventListener("click",async e=>{
   if(rep){const r=await api("/api/report/"+encodeURIComponent(rep.dataset.rep));$("dlgT").textContent=rep.dataset.t;$("dlgB").textContent=JSON.stringify(r,null,2);$("dlg").showModal()}
 });
 $("dlgX").onclick=()=>$("dlg").close();
-$("save").onclick=async()=>{const b={};for(const k of["capital","symbols","risk_pct","underlying","universe","trade_as","option_strike","spread_wing","margin_per_lot","option_check_minutes"])b[k]=$(k).value;await api("/api/settings",b);$("saved").textContent="Saved";setTimeout(()=>$("saved").textContent="",1500)};
+$("save").onclick=async()=>{const b={};for(const k of["capital","symbols","risk_pct","underlying","universe","order_flow","trade_as","option_strike","spread_wing","margin_per_lot","option_check_minutes"])b[k]=$(k).value;await api("/api/settings",b);$("saved").textContent="Saved";setTimeout(()=>$("saved").textContent="",1500)};
 let lastAlert=null;
 function alertOnActions(s){
   const st=s.steps.find(x=>x.id==="in-trade");const acts=(st&&st.brief&&st.brief.actions)||[];

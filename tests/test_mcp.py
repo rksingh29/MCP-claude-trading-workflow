@@ -201,3 +201,32 @@ def test_server_lists_tools_and_prompts():
             "monthly_review", "market_clock", "portfolio", "orb_scanner"} <= names
     prompts = {p.name for p in asyncio.run(srv.list_prompts())}
     assert prompts == {"pre-open", "open", "in-trade", "close", "weekly"}
+
+
+@pytest.mark.parametrize("mode,flow,expect", [
+    ("gate", {"ok": True, "result": {"verdict": "AGAINST", "why": ["volume delta -40% of volume runs against the long"]}}, "SKIP"),
+    ("warn", {"ok": True, "result": {"verdict": "AGAINST", "why": ["x"]}}, "PASS"),
+    ("gate", {"ok": False, "error": "no order book"}, "PASS"),
+])
+def test_order_flow_gate(home, mode, flow, expect):
+    from nse_core import plan as PL
+    w = wf(None)
+    w.save_session(morning={"size_factor": 1, "trade_today": True}, capital=400000)
+    PL.save(PL.new("NIFTY", "future", "long", 26090, 26000, 26270, created_by="test"))
+    res = {"orb_scanner": {"ok": True, "result": {"results": [{"symbol": "NIFTY", "state": "TRIGGERED"}]}},
+           "intraday_time_machine": {"ok": True, "result": {"verdict": "FAVOURABLE"}},
+           "order_flow": flow,
+           "drawdown_circuit_breaker": {"ok": True, "result": {"plan_check": {"result": "PASS", "why": "fits"}}}}
+    calls = []
+
+    def run(script, args, **kw):
+        calls.append(kw["name"])
+        return dict(res.get(kw["name"], {"ok": True, "result": {}}))
+    w.run_script = run
+    out = w.scan_and_plan(save=False, order_flow=mode)
+    s = out["summary"]
+    assert s["result"] == expect and "order_flow" in s
+    if expect == "SKIP":
+        assert "order flow runs against" in s["why"] and "position_sizer" not in calls
+    if not flow["ok"]:
+        assert s["order_flow"]["verdict"] == "UNAVAILABLE" and out["steps"]["order_flow"]["expected"]

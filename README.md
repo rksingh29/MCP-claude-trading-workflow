@@ -136,6 +136,16 @@ Scan and plan can trade the index signal as options. Pick **Trade the signal as*
 - **Margin for short options:** this is estimated unless you enter Dhan's figure under **Short margin per lot**.
 - **Check interval:** while an option is open, Autopilot checks it every minute (**Check an open option every**).
 
+## Order flow before a ticket
+After the time machine approves a setup, Scan and plan runs an order-flow check on the future (or stock) behind the signal. It reads Dhan data only.
+
+- **Volume delta:** estimated from 1-minute bars, by where each bar closed in its range.
+- **VWAP:** whether price is on the signal's side of VWAP.
+- **OI build-up:** whether fresh positions are opening in the direction of the move.
+- **Order book:** total buy vs sell quantity and the spread.
+
+The verdict is CONFIRMS, NEUTRAL or AGAINST. With **Order-flow check** set to *On* (the default), an AGAINST verdict turns the signal into SKIP. Set it to *Show only* or *Off* to change that. The verdict and its reasons appear on the ticket and in the Activity log. Dhan's REST API has no tick data, so the delta is a bar-based estimate.
+
 ## Paper trading
 Run the whole routine without real money. Nothing is ever sent to Dhan: only prices are read.
 
