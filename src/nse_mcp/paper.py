@@ -76,8 +76,13 @@ def position_from_plan(p: dict, qty: int, now: datetime) -> dict:
         pos["expiry"] = p["option"].get("expiry")
         if p["option"].get("security_id"):
             pos["security_id"] = p["option"]["security_id"]
+    if p.get("intraday") is not None:
+        pos["intraday"] = bool(p["intraday"])
+    if p.get("legs"):
+        pos["legs"] = p["legs"]
+        pos["security_id"] = None
     ul = p.get("underlying_levels")
-    if ul:
+    if ul and inst != "option":
         pos["spot_invalidation"] = {"below" if p["side"] == "long" else "above": ul["stop"]}
     return pos
 
@@ -134,6 +139,8 @@ def _close_row(pos: dict, price: float, reason: str, now: datetime) -> dict:
     gross = round(sgn * (price - entry) * qty, 2)
     try:
         cost = CH.round_trip(KINDS.get(pos.get("instrument"), "future"), entry, price, qty, side)["total"]
+        if pos.get("legs"):
+            cost = round(cost * len(pos["legs"]), 2)  # each leg is traded both ways
     except Exception:  # charges are an estimate; never block a close on them
         cost = None
     risk = abs(entry - float(pos.get("initial_stop") or pos.get("stop") or entry))

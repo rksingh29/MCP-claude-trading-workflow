@@ -255,3 +255,20 @@ def test_activity_logs_runs_and_results(home):
     s = app.state()
     assert s["activity"][0]["kind"] == "paper" and s["settings"]["sound"] is True
     assert (home / "activity").exists()
+
+
+def test_open_option_checks_every_minute(monkeypatch):
+    from datetime import timedelta
+    from nse_mcp import paper as PT
+    app = D.App()
+    app.save_settings({"autopilot": True, "check_minutes": 5, "trade_as": "option_buy", "option_check_minutes": 1})
+    t0 = datetime(2026, 12, 21, 10, 0, tzinfo=IST)
+    save_report("check_trade", {"generated_at": t0.isoformat(), "summary": {"actions": []}}, t0)
+    monkeypatch.setattr(D, "latest_report", lambda tool, since: (None, {"generated_at": t0.isoformat(),
+                                                                         "summary": {"actions": []}}) if tool == "check_trade" else None)
+    later = t0 + timedelta(minutes=2)
+    assert "in-trade" not in app.autopilot_due(later)
+    PT._write(PT.positions_file(), [{"id": "paper-1", "instrument": "option", "contract": "NIFTY 29DEC26 26000 CE"}])
+    assert app.option_open() and "in-trade" in app.autopilot_due(later)
+    s = app.save_settings({"trade_as": "bogus", "margin_per_lot": "", "spread_wing": "3"})
+    assert s["trade_as"] == "option_buy" and s["margin_per_lot"] is None and s["spread_wing"] == 3

@@ -32,7 +32,7 @@ from . import dhan_auth
 from . import paper as PT
 from .registry import by_skill, discover
 from .runner import market_status, run_script, save_report
-from .workflows import Workflows
+from .workflows import TRADE_AS, Workflows
 
 # id, title, tool, IST window (start, end) or None, cadence, what it does
 STEPS = [
@@ -122,8 +122,8 @@ def _brief(tool: str, rep: dict) -> dict:
         return {k: s.get(k) for k in ("decision", "size_factor", "exposure_pct", "bias", "events_today",
                                       "max_new_risk_today_rs", "note") if s.get(k) not in (None, [], "")}
     if tool == "scan_and_plan":
-        return {k: s.get(k) for k in ("instrument", "result", "why", "symbol", "verdict", "risk_check", "ticket",
-                                      "paper_trade", "states") if s.get(k) not in (None, {}, "")}
+        return {k: s.get(k) for k in ("instrument", "result", "why", "symbol", "verdict", "option", "risk_check",
+                                      "ticket", "paper_trade", "states") if s.get(k) not in (None, {}, "")}
     if tool == "check_trade":
         b = {k: s.get(k) for k in ("actions", "day_pnl", "oi_read", "oi_note", "warnings") if s.get(k) not in (None, [])}
         if s.get("paper") and s.get("source") != "paper":
@@ -255,7 +255,8 @@ class App:
         p = self.settings_path()
         s = {"capital": None, "symbols": "NIFTY,BANKNIFTY", "risk_pct": 0.5, "underlying": "NIFTY",
              "universe": "nifty50", "autopilot": False, "check_minutes": 5, "paper": False,
-             "sound": True}
+             "sound": True, "trade_as": "futures", "option_strike": "", "spread_wing": 2, "margin_per_lot": None,
+             "option_check_minutes": 1}
         if p.exists():
             try:
                 s.update(json.loads(p.read_text()))
@@ -274,6 +275,16 @@ class App:
         for k in ("autopilot", "paper", "sound"):
             if k in new:
                 s[k] = bool(new[k])
+        if new.get("trade_as") in TRADE_AS:
+            s["trade_as"] = new["trade_as"]
+        if "option_strike" in new and new["option_strike"] in ("", "atm", "itm1", "itm2", "otm1"):
+            s["option_strike"] = new["option_strike"]
+        if new.get("spread_wing") not in (None, ""):
+            s["spread_wing"] = max(1, min(10, int(float(new["spread_wing"]))))
+        if "margin_per_lot" in new:
+            s["margin_per_lot"] = float(new["margin_per_lot"]) if new["margin_per_lot"] not in (None, "") else None
+        if new.get("option_check_minutes") not in (None, ""):
+            s["option_check_minutes"] = max(1, min(60, int(float(new["option_check_minutes"]))))
         if new.get("check_minutes") not in (None, ""):
             s["check_minutes"] = max(2, min(60, int(float(new["check_minutes"]))))
         p = self.settings_path()
@@ -407,7 +418,10 @@ class App:
                 res = self.wf.morning_routine(cap, symbols=s["symbols"], save=True)
             elif sid == "open":
                 res = self.wf.scan_and_plan(cap, symbols=s["symbols"], risk_pct=float(s["risk_pct"]), save=True,
-                                      paper=bool(s.get("paper")))
+                                            paper=bool(s.get("paper")), trade_as=s.get("trade_as") or "futures",
+                                            option_strike=s.get("option_strike") or None,
+                                            spread_wing=int(s.get("spread_wing") or 2),
+                                            margin_per_lot=s.get("margin_per_lot"))
             elif sid == "log":
                 if not (home() / "plan.json").exists():
                     save_report("log_trade", {"generated_at": now_ist().isoformat(timespec="seconds"), "summary": {
@@ -468,12 +482,25 @@ class App:
                 due.append("open")
         if _t("09:30") <= t <= _t("15:20"):
             when, _ = last("check_trade")
+            if self.option_open():
+                every = timedelta(minutes=int(s.get("option_check_minutes") or 1))
             if when is None or now - when >= every:
                 due.append("in-trade")
         when, _ = last("end_of_day")
         if t >= _t("15:45") and when is None:
             due.append("close")
         return due
+
+    def option_open(self) -> bool:
+        """An option position is open (paper, journal or at Dhan): check it every minute, not every five."""
+        if any(p.get("instrument") == "option" for p in PT.open_positions()):
+            return True
+        if any(r.get("status") == "open" and r.get("instrument") == "option" for r in J.load()):
+            return True
+        got = latest_report("check_trade", _since("daily", now_ist()))
+        acts = ((got[1].get("summary") or {}).get("actions") if got else None) or []
+        return any(isinstance(a, dict) and str(a.get("contract") or "").rstrip().upper().endswith(("CE", "PE"))
+                   for a in acts)
 
     def autopilot_tick(self, now: datetime | None = None) -> list[str]:
         now = now or now_ist()
@@ -675,6 +702,7 @@ button.ghost{background:transparent;color:var(--accent)}button:disabled{opacity:
 .err{color:var(--fail);font-size:14px;margin-top:6px}
 aside{display:flex;flex-direction:column;gap:16px}.box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
 .box h3{margin:0 0 8px;font-size:15px}label{display:block;font-size:13px;color:var(--muted);margin-top:6px}
+select{width:100%;font:inherit;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
 input{width:100%;font:inherit;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
 table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:3px 4px;border-bottom:1px solid var(--line)}
 pre{white-space:pre-wrap;font-size:12px;max-height:60vh;overflow:auto;background:var(--bg);padding:10px;border-radius:8px}
@@ -758,6 +786,19 @@ dialog{max-width:900px;width:92vw;border:1px solid var(--line);border-radius:12p
       <label for="capital">Trading capital (Rs)</label><input id="capital" inputmode="decimal">
       <label for="symbols">Index symbols</label><input id="symbols">
       <label for="risk_pct">Risk per trade (%)</label><input id="risk_pct" inputmode="decimal">
+      <label for="trade_as">Trade the signal as</label>
+      <select id="trade_as"><option value="futures">Futures (index) / cash (stocks)</option>
+        <option value="option_buy">Option buy (CE on long, PE on short)</option>
+        <option value="option_sell">Option sell, naked (intraday only, 15:15 square-off)</option>
+        <option value="option_spread">Option credit spread (hedged, may be held overnight)</option></select>
+      <div id="optset">
+      <label for="option_strike">Strike</label>
+      <select id="option_strike"><option value="">Default (ATM to buy, 1 OTM to sell)</option><option value="atm">ATM</option>
+        <option value="itm1">1 strike ITM</option><option value="itm2">2 strikes ITM</option><option value="otm1">1 strike OTM</option></select>
+      <label for="spread_wing">Spread wing (strikes away)</label><input id="spread_wing" inputmode="numeric">
+      <label for="margin_per_lot">Short margin per lot (Rs, blank = estimate)</label><input id="margin_per_lot" inputmode="decimal">
+      <label for="option_check_minutes">Check an open option every (minutes)</label><input id="option_check_minutes" inputmode="numeric">
+      </div>
       <label for="underlying">Underlying for OI</label><input id="underlying">
       <label for="universe">Swing screen universe</label><input id="universe">
       <p><button id="save">Save</button> <span class="note" id="saved"></span></p>
@@ -811,8 +852,8 @@ async function refresh(){
   if(!modeSet){setMode(c.mode);modeSet=true}
   if(!$("cid").value&&c.client_id)$("cid").value=c.client_id;
   $("ver").textContent="nse-mcp "+s.version;
-  if(!filled){for(const k of["capital","symbols","risk_pct","underlying","universe"])$(k).value=s.settings[k]??"";
-    $("ap").checked=!!s.settings.autopilot;$("snd").checked=s.settings.sound!==false;$("pm").checked=!!s.settings.paper;$("apmin").value=s.settings.check_minutes??5;filled=true}
+  if(!filled){for(const k of["capital","symbols","risk_pct","underlying","universe","trade_as","option_strike","spread_wing","margin_per_lot","option_check_minutes"])$(k).value=s.settings[k]??"";
+    $("ap").checked=!!s.settings.autopilot;$("snd").checked=s.settings.sound!==false;optVis();$("pm").checked=!!s.settings.paper;$("apmin").value=s.settings.check_minutes??5;filled=true}
   $("apstate").textContent=s.settings.autopilot?("On."+(s.autopilot.last?" Last started "+(s.autopilot.started||[]).join(", ")+" at "+new Date(s.autopilot.last).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit"})+".":"")+(s.market==="weekend"||s.market==="holiday"?" Market closed today, so nothing runs.":"")):"Off: run each step with its button.";
   alertOnActions(s);
   paperView(s);
@@ -845,7 +886,7 @@ document.addEventListener("click",async e=>{
   if(rep){const r=await api("/api/report/"+encodeURIComponent(rep.dataset.rep));$("dlgT").textContent=rep.dataset.t;$("dlgB").textContent=JSON.stringify(r,null,2);$("dlg").showModal()}
 });
 $("dlgX").onclick=()=>$("dlg").close();
-$("save").onclick=async()=>{const b={};for(const k of["capital","symbols","risk_pct","underlying","universe"])b[k]=$(k).value;await api("/api/settings",b);$("saved").textContent="Saved";setTimeout(()=>$("saved").textContent="",1500)};
+$("save").onclick=async()=>{const b={};for(const k of["capital","symbols","risk_pct","underlying","universe","trade_as","option_strike","spread_wing","margin_per_lot","option_check_minutes"])b[k]=$(k).value;await api("/api/settings",b);$("saved").textContent="Saved";setTimeout(()=>$("saved").textContent="",1500)};
 let lastAlert=null;
 function alertOnActions(s){
   const st=s.steps.find(x=>x.id==="in-trade");const acts=(st&&st.brief&&st.brief.actions)||[];
@@ -861,6 +902,8 @@ function actView(s){
 }
 async function saveAp(){await api("/api/settings",{autopilot:$("ap").checked,check_minutes:$("apmin").value});refresh()}
 $("ap").onchange=saveAp;
+function optVis(){$("optset").hidden=$("trade_as").value==="futures"}
+$("trade_as").addEventListener("change",optVis);
 $("snd").onchange=async()=>{await api("/api/settings",{sound:$("snd").checked});refresh()};$("apmin").onchange=saveAp;
 $("pm").onchange=async()=>{await api("/api/settings",{paper:$("pm").checked});refresh()};
 const rs=v=>"Rs "+Number(v||0).toLocaleString("en-IN",{maximumFractionDigits:2});

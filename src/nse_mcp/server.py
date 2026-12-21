@@ -62,11 +62,17 @@ def build_server(tools: list[SkillTool] | None = None) -> Any:
                           "run the intraday time machine (skips UNFAVOURABLE / NO TRADE, and COIN FLIP unless "
                           "allow_coin_flip), size it with the morning size factor and re-check the circuit breaker. "
                           "Returns a ticket for the user to place in Dhan. Never places an order. With paper=true a PASS/REDUCE "
-                          "ticket is also taken as a simulated paper trade.")
+                          "ticket is also taken as a simulated paper trade. trade_as: futures (default), "
+                          "option_buy (CE on a long signal, PE on a short), option_sell (naked, intraday only) or "
+                          "option_spread (credit spread with a bought wing, may be held overnight); option_strike "
+                          "atm/itm1/itm2/otm1; margin_per_lot from Dhan for shorts (estimated if left out).")
     def scan_and_plan(capital: float | None = None, symbols: str = "NIFTY,BANKNIFTY", risk_pct: float = 0.5,
                       pick: str | None = None, side: str | None = None, orb_args: list[str] | None = None,
-                      allow_coin_flip: bool = False, save_report: bool = True, paper: bool = False) -> dict:
-        return wf.scan_and_plan(capital, symbols, risk_pct, pick, side, orb_args, allow_coin_flip, save_report, paper)
+                      allow_coin_flip: bool = False, save_report: bool = True, paper: bool = False,
+                      trade_as: str = "futures", option_strike: str | None = None, spread_wing: int = 2,
+                      margin_per_lot: float | None = None) -> dict:
+        return wf.scan_and_plan(capital, symbols, risk_pct, pick, side, orb_args, allow_coin_flip, save_report, paper,
+                                trade_as, option_strike, spread_wing, margin_per_lot)
 
     @srv.tool(description="After the user has placed the order in Dhan: log it in the trade journal from the latest "
                           "plan.json, or pass journal `add` flags in args (e.g. --underlying NIFTY --entry 120 --stop 85 "

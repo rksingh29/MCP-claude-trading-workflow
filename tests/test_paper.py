@@ -158,3 +158,56 @@ def test_check_trade_follows_paper_when_no_dhan_positions(home):
     assert out["summary"]["source"] == "paper" and out["summary"]["actions"][0]["action"] == "HOLD"
     names = [c[0] for c in r.calls]
     assert names.count("exit_manager") == 2  # take probe + paper check; no plan.json fallback
+
+
+
+
+def _chain(home):
+    from nse_core import io
+    from nse_core.dhan_client import chain_to_rows
+    rows = []
+    for k in range(-6, 7):
+        strike = 26000 + 50 * k
+        for opt, d in (("CE", 0.5 - 0.08 * k), ("PE", -(0.5 + 0.08 * k))):
+            d = max(-0.98, min(0.98, d))
+            px = max(2.0, 120 - 45 * k if opt == "CE" else 120 + 45 * k)
+            rows.append({"expiry": "2026-12-29", "strike": float(strike), "option_type": opt, "ltp": px, "iv": 0.12,
+                         "delta": d, "gamma": 0.0011, "bid": px - 0.5, "ask": px + 0.5, "security_id": str(40000 + k * 2 + (opt == "PE"))})
+    p = home / "chain.csv"
+    io.save_chain(p, {"spot": 26012.4, "expiry": "2026-12-29", "rows": rows})
+    return p
+
+
+@pytest.mark.parametrize("trade_as,side,legs", [("option_buy", "long", 0), ("option_spread", "short", 2)])
+def test_option_trade_from_scan(home, trade_as, side, legs):
+    chain = _chain(home)
+    w = wf(None)
+    w.save_session(morning={"size_factor": 1, "trade_today": True}, capital=1000000)
+    PL.save(PL.new("NIFTY", "future", "long", 26010, 25960, 26110, created_by="nse-orb-scanner", lot_size=65))
+    real = runner.run_script
+
+    def fake(script, args, **kw):
+        n = kw["name"]
+        if n == "orb_scanner":
+            return {"ok": True, "result": {"results": [{"symbol": "NIFTY", "state": "TRIGGERED"}]}}
+        if n == "intraday_time_machine":
+            return {"ok": True, "result": {"verdict": "FAVOURABLE"}}
+        if n == "drawdown_circuit_breaker":
+            return {"ok": True, "result": {"plan_check": {"result": "PASS", "why": "fits"}}}
+        if n == "options_strategy_advisor_option_plan":
+            args = list(args) + ["--chain", str(chain)]
+        if n == "exit_manager":
+            pos = json.loads(open(args[args.index("--positions") + 1]).read())
+            q = home / "q.json"
+            q.write_text(json.dumps({p["id"]: pos[0]["entry"] for p in pos}))
+            args = [str(a) for a in args if a != "--live"] + ["--quotes", str(q), "--now", "2026-12-21T10:30"]
+        return real(script, [str(a) for a in args], json_flag=kw.get("json_flag", True), uses_market_data=False,
+                    name=n, save=False)
+    w.run_script = fake
+    s = w.scan_and_plan(save=False, paper=True, trade_as=trade_as)["summary"]
+    assert s["result"] == "PASS", s
+    assert s["ticket"]["contract"].startswith("NIFTY 29DEC26") and s["ticket"]["side"] == side
+    assert s["paper_trade"]["ok"], s["paper_trade"]
+    pos = PT.open_positions()[0]
+    assert pos["instrument"] == "option" and len(pos.get("legs") or []) == legs
+    assert pos["intraday"] is (trade_as != "option_spread")

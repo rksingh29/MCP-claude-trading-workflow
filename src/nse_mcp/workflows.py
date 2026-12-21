@@ -28,8 +28,16 @@ EVENT_HALF_SIZE = {"high", "expiry"}
 INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "NIFTY 50", "NIFTY BANK"}
 
 
-def orb_instrument(symbols: str, orb_args: list[str] | None = None) -> str:
+TRADE_AS = {"futures": None, "option_buy": "buy", "option_sell": "sell", "option_spread": "spread"}
+OPTION_LABEL = {"option_buy": "index options: buy CE on a long signal, PE on a short",
+                "option_sell": "index options: sell PE on a long signal, CE on a short (naked, intraday only)",
+                "option_spread": "index options: credit spread in the signal's direction (hedged, may be held overnight)"}
+
+
+def orb_instrument(symbols: str, orb_args: list[str] | None = None, trade_as: str = "futures") -> str:
     """What the ORB scan trades for these symbols (the scanner's own defaults)."""
+    if trade_as in OPTION_LABEL:
+        return OPTION_LABEL[trade_as]
     syms = {x.strip().upper() for x in symbols.split(",") if x.strip()}
     if syms and syms <= INDEX_SYMBOLS:
         return "index futures (front month)"
@@ -162,7 +170,11 @@ class Workflows:
     # ---- 5-7: open to 11:30 --------------------------------------------------
     def scan_and_plan(self, capital: float | None = None, symbols: str = "NIFTY,BANKNIFTY", risk_pct: float = 0.5,
                       pick: str | None = None, side: str | None = None, orb_args: list[str] | None = None,
-                      allow_coin_flip: bool = False, save: bool = True, paper: bool = False) -> dict:
+                      allow_coin_flip: bool = False, save: bool = True, paper: bool = False,
+                      trade_as: str = "futures", option_strike: str | None = None, spread_wing: int = 2,
+                      margin_per_lot: float | None = None) -> dict:
+        if trade_as not in TRADE_AS:
+            raise ValueError(f"trade_as must be one of {', '.join(TRADE_AS)}")
         sess = self.session()
         capital = capital or sess.get("capital")
         if not capital:
@@ -178,7 +190,7 @@ class Workflows:
         results = (scan.get("result") or {}).get("results", [])
         trig = [r for r in results if r.get("state") == "TRIGGERED"]
         target = pick or (trig[0]["symbol"] if trig else None)
-        summary: dict[str, Any] = {"instrument": orb_instrument(symbols, orb_args),
+        summary: dict[str, Any] = {"instrument": orb_instrument(symbols, orb_args, trade_as),
                                    "states": {r["symbol"]: r.get("state") for r in results}}
         if not target:
             summary.update(result="WAIT", why="no TRIGGERED setup yet; re-run after the next 5-minute bar (cut-off 11:30)")
@@ -195,10 +207,29 @@ class Workflows:
         if verdict in ("UNFAVOURABLE", "NO TRADE") or (verdict == "COIN FLIP" and not allow_coin_flip):
             summary.update(result="SKIP", why=f"time machine: {verdict}")
             return self._envelope("scan_and_plan", True, steps, summary, save)
+        if TRADE_AS[trade_as]:
+            if target.upper() not in INDEX_SYMBOLS:
+                summary.update(result="ERROR", why=f"option trades are for index symbols only; {target} is a stock")
+                return self._envelope("scan_and_plan", True, steps, summary, save)
+            op_args = ["--from-plan", "--mode", TRADE_AS[trade_as]]
+            if option_strike:
+                op_args += ["--strike", option_strike]
+            if trade_as == "option_spread":
+                op_args += ["--wing", spread_wing]
+            op = self.run("nse-options-strategy-advisor:option_plan", op_args)
+            steps["option_plan"] = op
+            if not op.get("ok"):
+                summary.update(result="ERROR", why=f"option plan: {op.get('error')}")
+                return self._envelope("scan_and_plan", True, steps, summary, save)
+            o = op.get("result") or {}
+            summary["option"] = {k: o.get(k) for k in ("contract", "entry", "stop", "target", "delta", "stop_note",
+                                                       "holding", "max_loss_per_lot_rs", "expiry") if o.get(k) is not None}
         factor = morning.get("size_factor")
         sz_args = ["plan", "--capital", capital, "--risk-pct", risk_pct]
         if factor is not None:
             sz_args += ["--size-factor", factor]
+        if margin_per_lot:
+            sz_args += ["--margin-per-lot", margin_per_lot]
         sz = self.run("nse-position-sizer", sz_args)
         steps["size"] = sz
         cb = self.run("nse-drawdown-circuit-breaker", ["--capital", capital, "--plan"])
@@ -229,7 +260,11 @@ class Workflows:
              "quantity": size.get("quantity") or p.get("qty"), "risk_rs": size.get("risk_rs"),
              "square_off": p.get("square_off")}
         if p.get("option"):
-            t["option"] = p["option"]
+            t["option"] = {k: v for k, v in p["option"].items() if k in ("strike", "option_type", "expiry", "wing_strike")}
+        if p.get("legs"):
+            t["legs"] = ", ".join(f"{l['action']} {int(l['strike'])} {l['option_type']} @ {l.get('price')}" for l in p["legs"])
+        if p["instrument"] == "option":
+            t["holding"] = "may be held overnight (hedged)" if p.get("intraday") is False else "intraday: square off by 15:15"
         return {k: v for k, v in t.items() if v is not None}
 
     # ---- 8: log it -----------------------------------------------------------------

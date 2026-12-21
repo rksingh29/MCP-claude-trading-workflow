@@ -120,6 +120,22 @@ These are also available as prompts: `/pre-open`, `/open`, `/in-trade`, `/close`
 | After 15:30 | `end_of_day()` | Reconcile the journal with Dhan → today's stats → tomorrow's circuit breaker → RS and VCP screens → breakout plans |
 | Weekly / monthly | `weekly_review()`, `monthly_review()` | Weekly digest and sector rotation; journal backtest and stats by setup |
 
+## Options
+Scan and plan can trade the index signal as options. Pick **Trade the signal as** in the dashboard Settings, or pass `trade_as` to `scan_and_plan`. The ORB scan and the time machine still read the index; only the instrument changes.
+
+| `trade_as` | Long signal | Short signal | Held |
+|---|---|---|---|
+| `futures` (default) | buy futures | sell futures | intraday |
+| `option_buy` | buy CE | buy PE | intraday, square-off 15:15 |
+| `option_sell` | sell PE | sell CE | intraday only, never overnight unhedged |
+| `option_spread` | sell PE + buy a lower PE | sell CE + buy a higher CE | may be held overnight; closed on expiry day after 14:30 |
+
+- **Expiry:** the nearest one, or the next if today is expiry day.
+- **Strike:** ATM to buy and one strike out of the money to sell. Change it with **Strike**.
+- **Stop and target:** the index levels are moved onto the premium with the chain's delta and gamma. A bought option's stop is never more than 40% of the premium. A spread stops at twice the credit and takes 60% of it.
+- **Margin for short options:** this is estimated unless you enter Dhan's figure under **Short margin per lot**.
+- **Check interval:** while an option is open, Autopilot checks it every minute (**Check an open option every**).
+
 ## Paper trading
 Run the whole routine without real money. Nothing is ever sent to Dhan: only prices are read.
 
