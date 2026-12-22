@@ -649,17 +649,44 @@ def make_handler(app: App):
     return H
 
 
-def serve(port: int = 8765, open_browser: bool = True) -> None:
-    app = App()
-    srv = None
-    for p in range(port, port + 20):
+class _Server(ThreadingHTTPServer):
+    """Never shares a port. HTTPServer sets SO_REUSEADDR, and on Windows that lets a second program bind a port
+    another one is already listening on, so the "port taken, try the next" fallback would never fire."""
+    allow_reuse_address = False
+    daemon_threads = True
+
+    def server_bind(self):
+        import socket
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def _in_use(port: int) -> bool:
+    """Something already answers on 127.0.0.1:port."""
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def bind(app, port: int, tries: int = 20):
+    """The first free port from `port` on: skip any that answers, and any we can't bind exclusively."""
+    for p in range(port, port + tries):
+        if _in_use(p):
+            continue
         try:
-            srv = ThreadingHTTPServer(("127.0.0.1", p), make_handler(app))
-            break
+            return _Server(("127.0.0.1", p), make_handler(app))
         except OSError:
             continue
-    if srv is None:
-        raise SystemExit(f"no free port between {port} and {port + 19}")
+    raise SystemExit(f"no free port between {port} and {port + tries - 1}: start with --port <another number>")
+
+
+def serve(port: int = 8765, open_browser: bool = True) -> None:
+    app = App()
+    srv = bind(app, port)
+    if srv.server_address[1] != port:
+        print(f"Port {port} is in use by another program, so the dashboard uses {srv.server_address[1]}.", flush=True)
     url = f"http://127.0.0.1:{srv.server_address[1]}/?k={app.key}"
     print(f"nse-mcp {__version__} workflow dashboard: {url}", flush=True)
     print("Leave this window open while you use the dashboard. Close it (or Ctrl+C) to stop.")

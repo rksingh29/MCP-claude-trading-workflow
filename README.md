@@ -37,6 +37,7 @@ Dhan access tokens expire daily, so update the token and restart the client each
 
 Optional environment variables:
 - `NSE_TRADING_HOME`: where the journal, plans and reports live. Default `~/.nse-trading`.
+- `NSE_MCP_PORT`: the dashboard port. Default 8765. You can also start it with `nse-mcp.exe --dashboard --port 8790`. If the port is in use, the dashboard takes the next free one and prints which one it used.
 - `NSE_MCP_TIMEOUT`: seconds allowed per script. Default 600.
 - `NSE_SKILLS_DIR`: use a local checkout of the skills instead of the installed copy.
 

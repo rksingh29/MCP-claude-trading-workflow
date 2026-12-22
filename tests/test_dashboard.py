@@ -272,3 +272,18 @@ def test_open_option_checks_every_minute(monkeypatch):
     assert app.option_open() and "in-trade" in app.autopilot_due(later)
     s = app.save_settings({"trade_as": "bogus", "margin_per_lot": "", "spread_wing": "3"})
     assert s["trade_as"] == "option_buy" and s["margin_per_lot"] is None and s["spread_wing"] == 3
+
+
+def test_dashboard_skips_a_port_another_program_holds():
+    import socket
+    other = socket.socket()
+    other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    other.bind(("127.0.0.1", 0))
+    other.listen()
+    taken = other.getsockname()[1]
+    try:
+        srv = D.bind(D.App(), taken, tries=5)
+        assert srv.server_address[1] != taken
+        srv.server_close()
+    finally:
+        other.close()

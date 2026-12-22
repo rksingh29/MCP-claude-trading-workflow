@@ -7,6 +7,7 @@ Env:  DHAN_CLIENT_ID, DHAN_ACCESS_TOKEN (from the MCP client's env block),
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from typing import Any
 
@@ -186,7 +187,8 @@ def main(argv=None):
     ap.add_argument("--check-update", action="store_true", help="compare this version with the latest GitHub release")
     ap.add_argument("--upgrade", action="store_true", help="download and install the latest release")
     ap.add_argument("--dashboard", action="store_true", help="open the workflow dashboard in your browser")
-    ap.add_argument("--port", type=int, default=8765, help="dashboard port (default 8765)")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("NSE_MCP_PORT") or 8765),
+                    help="dashboard port (default 8765, or NSE_MCP_PORT); a port in use is skipped")
     ap.add_argument("--no-browser", action="store_true", help="with --dashboard: don't open a browser")
     a = ap.parse_args(argv)
     # Started by hand (double-click or a terminal, no arguments): show the dashboard, not a silent MCP server.
