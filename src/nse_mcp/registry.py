@@ -11,7 +11,7 @@ MARKET_DATA_SKILLS = {
     "nse-breakout-planner", "nse-canslim-screener", "nse-dividend-screener", "nse-earnings-reaction",
     "nse-edge-research", "nse-exit-manager", "nse-ftd-detector", "nse-intraday-oi-monitor",
     "nse-intraday-time-machine", "nse-market-breadth", "nse-momentum-burst", "nse-options-strategy-advisor",
-    "nse-orb-scanner", "nse-pair-trade-screener", "nse-portfolio", "nse-relative-strength",
+    "nse-orb-scanner", "nse-order-flow", "nse-pair-trade-screener", "nse-portfolio", "nse-relative-strength",
     "nse-sector-rotation", "nse-technical-analyst", "nse-uptrend-analyzer", "nse-vcp-screener",
     "nse-vix-regime", "nse-volatility-target-sizer",
 }

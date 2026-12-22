@@ -16,6 +16,8 @@ from datetime import datetime, time
 from pathlib import Path
 
 from nse_core import contracts
+
+from . import dhan_auth
 from nse_core.plan import home
 from nse_core.timeutil import IST, MARKET_CLOSE, MARKET_OPEN, now_ist
 
@@ -68,6 +70,40 @@ def save_report(name: str, payload: dict, now: datetime | None = None) -> Path:
     return out
 
 
+def is_frozen() -> bool:
+    """True inside a PyInstaller build (nse-mcp.exe), where sys.executable is the server itself."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def script_command(script: Path) -> list[str]:
+    """How to start one skill script: python script.py, or nse-mcp.exe --run-script script.py when frozen."""
+    if is_frozen():
+        return [sys.executable, "--run-script", str(script)]
+    return [sys.executable, str(script)]
+
+
+def run_script_inline(script: str, args: list[str]) -> int:
+    """Child side of --run-script: run a skill script as __main__ with its own argv and sys.path."""
+    import runpy
+    path = Path(script).resolve()
+    sys.argv = [str(path), *args]
+    sys.path.insert(0, str(path.parent))
+    try:
+        runpy.run_path(str(path), run_name="__main__")
+    except SystemExit as e:
+        code = e.code
+        if isinstance(code, str):
+            print(code, file=sys.stderr)
+            return 1
+        return int(code or 0)
+    except BaseException as e:  # show the real error, not PyInstaller's "Failed to execute script"
+        import traceback
+        traceback.print_exc()
+        print(f"{type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def run_script(script: Path, args: list[str] | None = None, *, json_flag: bool = True,
                uses_market_data: bool = False, name: str | None = None, save: bool = False,
                timeout: int | None = None) -> dict:
@@ -77,18 +113,38 @@ def run_script(script: Path, args: list[str] | None = None, *, json_flag: bool =
         args.append("--json")
     cwd = home()
     cwd.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env.setdefault("PYTHONIOENCODING", "utf-8")
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
     started = now_ist()
     name = name or script.stem
     out: dict = {"tool": name, "generated_at": started.isoformat(timespec="seconds"),
                  "data_delay": data_delay(uses_market_data, started), "market": market_status(started),
                  "command": f"{script.parent.parent.name}/scripts/{script.name} " + " ".join(args)}
-    try:
-        proc = subprocess.run([sys.executable, str(script), *args], cwd=str(cwd), env=env,
-                              capture_output=True, text=True, timeout=timeout or TIMEOUT)
-    except subprocess.TimeoutExpired:
+
+    def launch() -> subprocess.CompletedProcess | None:
+        env = dict(os.environ)
+        for k in ("DHAN_PIN", "DHAN_TOTP_SECRET"):  # skill scripts never need these
+            env.pop(k, None)
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if uses_market_data:
+            env.update(dhan_auth.child_env_overrides())
+        try:
+            return subprocess.run([*script_command(script), *args], cwd=str(cwd), env=env,
+                                  capture_output=True, text=True, timeout=timeout or TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return None
+
+    if uses_market_data:
+        auth = dhan_auth.ensure_token()
+        if auth.get("mode") == "totp" and (auth.get("refreshed") or not auth.get("ok")):
+            out["dhan_login"] = {k: v for k, v in auth.items() if k in ("ok", "refreshed", "expires", "error")}
+    proc = launch()
+    if proc is not None and proc.returncode != 0 and uses_market_data and "Dhan auth failed" in (proc.stderr or ""):
+        retry = dhan_auth.ensure_token(force=True)  # token rejected early (e.g. a login elsewhere): log in once more
+        if retry.get("mode") == "totp":
+            out["dhan_login"] = {k: v for k, v in retry.items() if k in ("ok", "refreshed", "expires", "error")}
+            if retry.get("ok"):
+                proc = launch()
+    if proc is None:
         out.update(ok=False, error=f"timed out after {timeout or TIMEOUT}s")
         return out
     stdout, stderr = _scrub(proc.stdout or ""), _scrub(proc.stderr or "")

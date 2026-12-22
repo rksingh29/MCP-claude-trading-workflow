@@ -20,10 +20,30 @@ from nse_core import plan as PL
 from nse_core.plan import home
 from nse_core.timeutil import now_ist
 
+from . import paper as PT
 from .registry import SkillTool
 from .runner import data_delay, market_status, run_script, save_report
 
 EVENT_HALF_SIZE = {"high", "expiry"}
+INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "NIFTY 50", "NIFTY BANK"}
+
+
+TRADE_AS = {"futures": None, "option_buy": "buy", "option_sell": "sell", "option_spread": "spread"}
+OPTION_LABEL = {"option_buy": "index options: buy CE on a long signal, PE on a short",
+                "option_sell": "index options: sell PE on a long signal, CE on a short (naked, intraday only)",
+                "option_spread": "index options: credit spread in the signal's direction (hedged, may be held overnight)"}
+
+
+def orb_instrument(symbols: str, orb_args: list[str] | None = None, trade_as: str = "futures") -> str:
+    """What the ORB scan trades for these symbols (the scanner's own defaults)."""
+    if trade_as in OPTION_LABEL:
+        return OPTION_LABEL[trade_as]
+    syms = {x.strip().upper() for x in symbols.split(",") if x.strip()}
+    if syms and syms <= INDEX_SYMBOLS:
+        return "index futures (front month)"
+    if "--stock-futures" in (orb_args or []):
+        return "stock futures (front month)" if not syms & INDEX_SYMBOLS else "index and stock futures"
+    return "stocks, cash intraday" if not syms & INDEX_SYMBOLS else "index futures and cash stocks"
 
 
 class Workflows:
@@ -150,7 +170,12 @@ class Workflows:
     # ---- 5-7: open to 11:30 --------------------------------------------------
     def scan_and_plan(self, capital: float | None = None, symbols: str = "NIFTY,BANKNIFTY", risk_pct: float = 0.5,
                       pick: str | None = None, side: str | None = None, orb_args: list[str] | None = None,
-                      allow_coin_flip: bool = False, save: bool = True) -> dict:
+                      allow_coin_flip: bool = False, save: bool = True, paper: bool = False,
+                      trade_as: str = "futures", option_strike: str | None = None, spread_wing: int = 2,
+                      margin_per_lot: float | None = None, order_flow: str = "gate") -> dict:
+        """order_flow: gate (AGAINST skips the trade), warn (show it only) or off."""
+        if trade_as not in TRADE_AS:
+            raise ValueError(f"trade_as must be one of {', '.join(TRADE_AS)}")
         sess = self.session()
         capital = capital or sess.get("capital")
         if not capital:
@@ -166,7 +191,8 @@ class Workflows:
         results = (scan.get("result") or {}).get("results", [])
         trig = [r for r in results if r.get("state") == "TRIGGERED"]
         target = pick or (trig[0]["symbol"] if trig else None)
-        summary: dict[str, Any] = {"states": {r["symbol"]: r.get("state") for r in results}}
+        summary: dict[str, Any] = {"instrument": orb_instrument(symbols, orb_args, trade_as),
+                                   "states": {r["symbol"]: r.get("state") for r in results}}
         if not target:
             summary.update(result="WAIT", why="no TRIGGERED setup yet; re-run after the next 5-minute bar (cut-off 11:30)")
             return self._envelope("scan_and_plan", True, steps, summary, save)
@@ -182,10 +208,41 @@ class Workflows:
         if verdict in ("UNFAVOURABLE", "NO TRADE") or (verdict == "COIN FLIP" and not allow_coin_flip):
             summary.update(result="SKIP", why=f"time machine: {verdict}")
             return self._envelope("scan_and_plan", True, steps, summary, save)
+        if order_flow != "off":
+            of = self.run("nse-order-flow", ["--from-plan", "--write"])
+            steps["order_flow"] = of
+            ofr = of.get("result") or {}
+            if of.get("ok"):
+                summary["order_flow"] = {"verdict": ofr.get("verdict"), "why": ofr.get("why")}
+                if ofr.get("verdict") == "AGAINST" and order_flow == "gate":
+                    summary.update(result="SKIP", why="order flow runs against the signal: " + "; ".join(ofr.get("why") or []))
+                    return self._envelope("scan_and_plan", True, steps, summary, save)
+            else:
+                of["expected"] = True  # no depth/bars (e.g. offline data): note it, don't block the trade
+                summary["order_flow"] = {"verdict": "UNAVAILABLE", "why": [str(of.get("error"))[:200]]}
+        if TRADE_AS[trade_as]:
+            if target.upper() not in INDEX_SYMBOLS:
+                summary.update(result="ERROR", why=f"option trades are for index symbols only; {target} is a stock")
+                return self._envelope("scan_and_plan", True, steps, summary, save)
+            op_args = ["--from-plan", "--mode", TRADE_AS[trade_as]]
+            if option_strike:
+                op_args += ["--strike", option_strike]
+            if trade_as == "option_spread":
+                op_args += ["--wing", spread_wing]
+            op = self.run("nse-options-strategy-advisor:option_plan", op_args)
+            steps["option_plan"] = op
+            if not op.get("ok"):
+                summary.update(result="ERROR", why=f"option plan: {op.get('error')}")
+                return self._envelope("scan_and_plan", True, steps, summary, save)
+            o = op.get("result") or {}
+            summary["option"] = {k: o.get(k) for k in ("contract", "entry", "stop", "target", "delta", "stop_note",
+                                                       "holding", "max_loss_per_lot_rs", "expiry") if o.get(k) is not None}
         factor = morning.get("size_factor")
         sz_args = ["plan", "--capital", capital, "--risk-pct", risk_pct]
         if factor is not None:
             sz_args += ["--size-factor", factor]
+        if margin_per_lot:
+            sz_args += ["--margin-per-lot", margin_per_lot]
         sz = self.run("nse-position-sizer", sz_args)
         steps["size"] = sz
         cb = self.run("nse-drawdown-circuit-breaker", ["--capital", capital, "--plan"])
@@ -193,6 +250,13 @@ class Workflows:
         pc = (cb.get("result") or {}).get("plan_check") or {}
         summary.update(result=pc.get("result", "CHECK"), risk_check=pc.get("why"), ticket=self.ticket(),
                        next="Place the order yourself in Dhan, then call log_trade.")
+        if paper and summary["result"] in ("PASS", "REDUCE"):
+            pt = self.paper_take(save=False)
+            steps["paper_take"] = pt
+            summary["paper_trade"] = pt["summary"]
+            summary["next"] = ("Paper trade taken: no order sent. The in-trade check follows it and closes it on the "
+                               "exit rules or at 15:15." if pt["summary"].get("ok") else
+                               f"Paper trade not taken: {pt['summary'].get('error')}")
         return self._envelope("scan_and_plan", True, steps, summary, save)
 
     @staticmethod
@@ -209,7 +273,13 @@ class Workflows:
              "quantity": size.get("quantity") or p.get("qty"), "risk_rs": size.get("risk_rs"),
              "square_off": p.get("square_off")}
         if p.get("option"):
-            t["option"] = p["option"]
+            t["option"] = {k: v for k, v in p["option"].items() if k in ("strike", "option_type", "expiry", "wing_strike")}
+        if p.get("legs"):
+            t["legs"] = ", ".join(f"{l['action']} {int(l['strike'])} {l['option_type']} @ {l.get('price')}" for l in p["legs"])
+        if isinstance(p.get("order_flow"), dict):
+            t["order_flow"] = p["order_flow"].get("verdict")
+        if p["instrument"] == "option":
+            t["holding"] = "may be held overnight (hedged)" if p.get("intraday") is False else "intraday: square off by 15:15"
         return {k: v for k, v in t.items() if v is not None}
 
     # ---- 8: log it -----------------------------------------------------------------
@@ -232,19 +302,133 @@ class Workflows:
                 used = "dhan"
                 steps["exit"] = self.run("nse-exit-manager", ["--positions", pos_file, "--live", "--update"])
             summary["day_pnl"] = (pf.get("result") or {}).get("day_pnl")
+            unlogged = [{k: x.get(k) for k in ("security_id", "contract", "instrument", "side", "qty", "entry", "stop")}
+                        for x in exits or [] if str(x.get("id", "")).startswith("dhan-")]
+            if unlogged:
+                summary["unlogged"] = unlogged
             if (pf.get("result") or {}).get("warnings"):
                 summary["warnings"] = pf["result"]["warnings"]
+        paper_res = self.paper_check(save=False) if PT.open_positions() else None
+        if paper_res is not None:
+            steps["paper"] = paper_res
+            summary["paper"] = paper_res["summary"]
+            if used is None:
+                used = "paper"
+                steps["exit"] = {"ok": True, "result": paper_res["summary"].get("checked", [])}
         if used is None:
             args = ["--plan", "--update"] + (["--ltp", plan_ltp] if plan_ltp is not None else ["--live"])
             steps["exit"] = self.run("nse-exit-manager", args)
             used = "plan"
         steps["oi"] = self.run("nse-intraday-oi-monitor", ["futures", "--underlying", underlying])
+        if not steps["oi"].get("ok") and market_status() != "open":
+            # outside market hours there are no fresh intraday OI bars: that is expected, not a failure
+            steps["oi"]["expected"] = True
+            summary["oi_note"] = "no intraday OI outside market hours"
         ex = steps["exit"].get("result") or []
         summary.update(source=used, actions=[{k: r.get(k) for k in ("id", "contract", "ltp", "action", "reason", "new_stop")}
                                              for r in ex] if isinstance(ex, list) else ex,
                        oi_read=(steps["oi"].get("result") or {}).get("read") or (steps["oi"].get("result") or {}).get("recent"),
                        square_off="15:15 IST")
         return self._envelope("check_trade", True, steps, summary, save)
+
+    def log_unlogged(self, security_id: str, stop: float, target: float | None = None) -> dict:
+        """Journal a position that is open at Dhan but not in the journal, with your stop (and target).
+        Reads the position fresh from Dhan, so quantity and average price are the broker's."""
+        pf = self.run("nse-portfolio", ["positions"])
+        exits = (pf.get("result") or {}).get("exit_positions") if pf.get("ok") else None
+        if exits is None:
+            return {"ok": False, "error": f"could not read Dhan positions: {pf.get('error')}"}
+        pos = next((x for x in exits if str(x.get("security_id")) == str(security_id)), None)
+        if not pos:
+            return {"ok": False, "error": f"no open Dhan position with security id {security_id}"}
+        if not str(pos.get("id", "")).startswith("dhan-"):
+            return {"ok": False, "error": f"{pos.get('contract')} is already in the journal ({pos.get('id')})"}
+        stop, entry, side = float(stop), float(pos["entry"]), pos["side"]
+        if (stop >= entry) if side == "long" else (stop <= entry):
+            return {"ok": False, "error": f"for a {side} position the stop must be {'below' if side == 'long' else 'above'} "
+                                          f"the entry {entry}"}
+        contract = str(pos["contract"])
+        args = ["add", "--underlying", contract.split("-")[0].split(" ")[0], "--instrument", pos["instrument"],
+                "--contract", contract, "--side", side, "--qty", int(pos["qty"]), "--entry", entry, "--stop", stop,
+                "--tags", f"sid:{security_id}", "--setup", "logged from Dhan"]
+        if target not in (None, ""):
+            args += ["--target", float(target)]
+        res = self.run("nse-trade-journal", args)
+        return {"ok": bool(res.get("ok")), "contract": contract, "side": side, "qty": pos["qty"], "entry": entry,
+                "stop": stop, "error": res.get("error"), "result": res.get("result")}
+
+    # ---- paper trading: simulated fills, no orders -----------------------------------
+    def _exit_check(self, pos_file: Path, update: bool) -> dict:
+        return self.run("nse-exit-manager", ["--positions", str(pos_file), "--live"] + (["--update"] if update else []))
+
+    def paper_take(self, ltp: float | None = None, save: bool = True) -> dict:
+        """Take the latest plan as a paper trade, filled at the live price (or the plan's entry if there is none)."""
+        steps: dict[str, Any] = {}
+        try:
+            p = PL.load()
+        except (FileNotFoundError, ValueError) as e:
+            return self._envelope("paper_take", True, steps, {"ok": False, "error": str(e)}, save)
+        if ltp is None:
+            qty, _ = PT.plan_quantity(p)
+            probe = PT.position_from_plan(p, qty or 1, now_ist())
+            tmp = PT.paper_dir() / "probe.json"
+            tmp.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps([probe]))
+            q = self._exit_check(tmp, update=False)
+            steps["live_price"] = q
+            got = q.get("result") if q.get("ok") else None
+            if isinstance(got, list) and got:
+                ltp = got[0].get("ltp")
+            tmp.unlink(missing_ok=True)
+        res = PT.take(p, ltp)
+        summary = ({"ok": True, **{k: res["position"].get(k) for k in ("id", "contract", "side", "qty", "entry", "stop",
+                                                                         "target", "fill", "qty_note")}}
+                   if res.get("ok") else res)
+        return self._envelope("paper_take", True, steps, summary, save)
+
+    def paper_check(self, save: bool = False) -> dict:
+        """Follow open paper trades with live prices; close the ones the exit manager says EXIT (stop, target,
+        trail, 15:15 square-off)."""
+        steps: dict[str, Any] = {}
+        if not PT.open_positions():
+            return self._envelope("paper_check", False, steps, {"open": 0, "checked": [], "closed": []}, save)
+        ex = self._exit_check(PT.positions_file(), update=True)
+        steps["exit"] = ex
+        results = ex.get("result") if ex.get("ok") and isinstance(ex.get("result"), list) else []
+        done = PT.apply_checks(results)
+        checked = [{**{k: r.get(k) for k in ("id", "contract", "ltp", "action", "reason", "new_stop", "pnl_rs")},
+                    "paper": True} for r in results]
+        summary = {"open": len(done["open"]), "checked": checked,
+                   "closed": [{k: c.get(k) for k in ("contract", "exit", "exit_reason", "net_pnl", "r_multiple")}
+                              for c in done["closed"]]}
+        if not ex.get("ok"):
+            summary["error"] = ex.get("error")
+        return self._envelope("paper_check", True, steps, summary, save)
+
+    def paper_close(self, pid: str, price: float | None = None, save: bool = True) -> dict:
+        """Close a paper trade by hand at `price`, or at the live price."""
+        steps: dict[str, Any] = {}
+        if price is None:
+            pos = next((r for r in PT.open_positions() if r.get("id") == pid), None)
+            if pos:
+                tmp = PT.paper_dir() / "probe.json"
+                tmp.write_text(json.dumps([pos]))
+                q = self._exit_check(tmp, update=False)
+                steps["live_price"] = q
+                got = q.get("result") if q.get("ok") else None
+                price = got[0].get("ltp") if isinstance(got, list) and got else None
+                tmp.unlink(missing_ok=True)
+                if price is None:
+                    price = pos.get("last_ltp")
+        if price is None:
+            res = {"ok": False, "error": "no live price: give the exit price"}
+        else:
+            res = PT.close(pid, price, "closed by hand")
+        return self._envelope("paper_close", True, steps, res, save)
+
+    @staticmethod
+    def paper_status() -> dict:
+        return PT.status()
 
     # ---- 10: after the close ---------------------------------------------------------
     def end_of_day(self, capital: float | None = None, universe: str = "nifty50", reconcile: bool = True,
@@ -270,6 +454,7 @@ class Workflows:
         summary = {"journal_in_sync": rec.get("in_sync"), "unlogged": rec.get("unlogged"),
                    "closed_in_journal": rec.get("closed_in_journal"),
                    "tomorrow_decision": ((steps.get("circuit_breaker") or {}).get("result") or {}).get("decision"),
+                   "paper_today": PT.stats(now_ist().date().isoformat()) if PT.closed_trades() or PT.open_positions() else None,
                    "vcp_candidates": [x.get("symbol") for x in (((steps.get("vcp") or {}).get("result") or {}).get("vcp") or [])]}
         return self._envelope("end_of_day", True, steps, summary, save)
 

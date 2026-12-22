@@ -7,6 +7,7 @@ Env:  DHAN_CLIENT_ID, DHAN_ACCESS_TOKEN (from the MCP client's env block),
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from typing import Any
 
@@ -15,7 +16,7 @@ try:  # mcp >= 2 renamed FastMCP to MCPServer
 except ImportError:  # pragma: no cover - mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server
 
-from nse_core import __version__
+from . import __version__
 
 from .registry import SkillTool, by_skill, discover
 from .runner import market_status, run_script
@@ -61,11 +62,20 @@ def build_server(tools: list[SkillTool] | None = None) -> Any:
     @srv.tool(description="Open to 11:30 IST: ORB scan on `symbols`; for a TRIGGERED setup (or `pick`) save plan.json, "
                           "run the intraday time machine (skips UNFAVOURABLE / NO TRADE, and COIN FLIP unless "
                           "allow_coin_flip), size it with the morning size factor and re-check the circuit breaker. "
-                          "Returns a ticket for the user to place in Dhan. Never places an order.")
+                          "Returns a ticket for the user to place in Dhan. Never places an order. With paper=true a PASS/REDUCE "
+                          "ticket is also taken as a simulated paper trade. trade_as: futures (default), "
+                          "option_buy (CE on a long signal, PE on a short), option_sell (naked, intraday only) or "
+                          "option_spread (credit spread with a bought wing, may be held overnight); option_strike "
+                          "atm/itm1/itm2/otm1; margin_per_lot from Dhan for shorts (estimated if left out). Before the "
+                          "ticket an order-flow check (depth imbalance, volume delta, VWAP, OI) runs: order_flow=gate "
+                          "skips a signal the flow is AGAINST, warn only reports it, off skips the check.")
     def scan_and_plan(capital: float | None = None, symbols: str = "NIFTY,BANKNIFTY", risk_pct: float = 0.5,
                       pick: str | None = None, side: str | None = None, orb_args: list[str] | None = None,
-                      allow_coin_flip: bool = False, save_report: bool = True) -> dict:
-        return wf.scan_and_plan(capital, symbols, risk_pct, pick, side, orb_args, allow_coin_flip, save_report)
+                      allow_coin_flip: bool = False, save_report: bool = True, paper: bool = False,
+                      trade_as: str = "futures", option_strike: str | None = None, spread_wing: int = 2,
+                      margin_per_lot: float | None = None, order_flow: str = "gate") -> dict:
+        return wf.scan_and_plan(capital, symbols, risk_pct, pick, side, orb_args, allow_coin_flip, save_report, paper,
+                                trade_as, option_strike, spread_wing, margin_per_lot, order_flow)
 
     @srv.tool(description="After the user has placed the order in Dhan: log it in the trade journal from the latest "
                           "plan.json, or pass journal `add` flags in args (e.g. --underlying NIFTY --entry 120 --stop 85 "
@@ -79,6 +89,23 @@ def build_server(tools: list[SkillTool] | None = None) -> Any:
     def check_trade(underlying: str = "NIFTY", use_dhan_positions: bool = True, plan_ltp: float | None = None,
                     save_report: bool = False) -> dict:
         return wf.check_trade(underlying, use_dhan_positions, plan_ltp, save_report)
+
+    @srv.tool(description="Paper trading (simulated, never sends an order). action: 'take' the latest plan as a paper "
+                          "trade filled at the live price; 'check' open paper trades with live prices and close those "
+                          "the exit manager says EXIT (stop, target, trail, 15:15 square-off); 'close' paper trade `id` "
+                          "at `price` or the live price; 'status' for open paper trades and paper P&L.")
+    def paper_trade(action: str = "status", id: str | None = None, price: float | None = None) -> dict:
+        if action == "take":
+            return wf.paper_take(price)
+        if action == "check":
+            return wf.paper_check(save=True)
+        if action == "close":
+            if not id:
+                return {"ok": False, "error": "give the paper trade id (see action=status)"}
+            return wf.paper_close(id, price)
+        if action == "status":
+            return wf.paper_status()
+        return {"ok": False, "error": "action must be take, check, close or status"}
 
     @srv.tool(description="After the close: reconcile the journal with Dhan (closes trades already flat at the broker), "
                           "today's stats, tomorrow's circuit-breaker decision, relative strength and VCP on `universe`, "
@@ -100,6 +127,21 @@ def build_server(tools: list[SkillTool] | None = None) -> Any:
     def market_clock() -> dict:
         from nse_core.timeutil import now_ist
         return {"now_ist": now_ist().isoformat(timespec="seconds"), "market": market_status()}
+
+    @srv.tool(description="Check whether a newer nse-mcp release exists on GitHub (current vs latest version and "
+                          "release notes). Changes nothing.")
+    def check_for_update() -> dict:
+        from .upgrade import check
+        return check()
+
+    @srv.tool(description="Download and install the latest nse-mcp release for this computer. Only with the user's "
+                          "explicit go-ahead (pass confirm=true). The standalone .exe swaps in the new version once "
+                          "it stops; the user then restarts Claude Desktop. A uvx install gets the command to run.")
+    def upgrade_server(confirm: bool = False) -> dict:
+        from .upgrade import check, upgrade
+        if not confirm:
+            return {**check(), "result": "not upgraded: call again with confirm=true once the user agrees"}
+        return upgrade()
 
     # ---- prompts: the routine as slash commands -------------------------------
     @srv.prompt(name="pre-open", description="Before the open: run the morning routine and summarise the day's stance.")
@@ -134,11 +176,29 @@ def build_server(tools: list[SkillTool] | None = None) -> Any:
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--run-script"]:  # frozen build: this process is one skill script, not the server
+        from .runner import run_script_inline
+        return run_script_inline(argv[1], argv[2:])
     ap = argparse.ArgumentParser(prog="nse-mcp", description="NSE trading skills as an MCP server (read-only).")
     ap.add_argument("--transport", default="stdio", choices=["stdio", "sse", "streamable-http"])
     ap.add_argument("--list-tools", action="store_true", help="print the tool names and exit")
     ap.add_argument("--version", action="version", version=f"nse-mcp {__version__}")
+    ap.add_argument("--check-update", action="store_true", help="compare this version with the latest GitHub release")
+    ap.add_argument("--upgrade", action="store_true", help="download and install the latest release")
+    ap.add_argument("--dashboard", action="store_true", help="open the workflow dashboard in your browser")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("NSE_MCP_PORT") or 8765),
+                    help="dashboard port (default 8765, or NSE_MCP_PORT); a port in use is skipped")
+    ap.add_argument("--no-browser", action="store_true", help="with --dashboard: don't open a browser")
     a = ap.parse_args(argv)
+    # Started by hand (double-click or a terminal, no arguments): show the dashboard, not a silent MCP server.
+    interactive = not argv and sys.stdin is not None and sys.stdin.isatty()
+    if a.dashboard or interactive:
+        from .dashboard import serve
+        return serve(a.port, open_browser=not a.no_browser)
+    if a.check_update or a.upgrade:
+        from .upgrade import main_cli
+        return main_cli("upgrade" if a.upgrade else "check")
     if a.list_tools:
         for t in discover():
             print(f"{t.name:45s} {t.skill}")
